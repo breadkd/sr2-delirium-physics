@@ -183,6 +183,10 @@ bool dead(const Ragdoll& doll) noexcept {
     return reinterpret_cast<unsigned char(__cdecl*)(Object)>(address(0x985630))(doll.human) != 0;
 }
 bool local_player(const Ragdoll& doll) noexcept { return read<Object>(address(0x21703d4)) == doll.human; }
+bool npc(Object human) noexcept {
+    // The stock player-human predicate at 0x926600 checks both fields.
+    return human && member<unsigned>(human, 0x4c) == 1 && member<unsigned char>(human, 0x3cc) != 1;
+}
 Object human_for_owner(std::uint32_t owner) noexcept {
     if (!owner)
         return nullptr;
@@ -191,24 +195,32 @@ Object human_for_owner(std::uint32_t owner) noexcept {
                                                                                                       : nullptr;
 }
 namespace {
-bool request_on_foot_ragdoll(Object human, int duration_ms) noexcept {
-    if (!human || member<unsigned char>(human, 0x595) != 0 || !(member<float>(human, 0x1124) > 0.f))
-        return false;
-    const auto owned_locally = address(0x806720);
-    const auto free_on_foot = address(0x95f500);
-    unsigned char owned_result, foot_result;
-    // These two SR2 predicates take the human in EAX.
-    // clang-format off
+bool owned_locally(Object human) noexcept {
+    const auto check = address(0x806720);
+    unsigned char result;
     __asm {
         mov eax, human
-        call owned_locally
-        mov owned_result, al
-        mov eax, human
-        call free_on_foot
-        mov foot_result, al
+        call check
+        mov result, al
     }
-    // clang-format on
-    if (!owned_result || !foot_result) return false;
+    return result != 0;
+}
+
+bool free_on_foot(Object human) noexcept {
+    const auto check = address(0x95f500);
+    unsigned char result;
+    __asm {
+        mov eax, human
+        call check
+        mov result, al
+    }
+    return result != 0;
+}
+
+bool request_on_foot_ragdoll(Object human, int duration_ms) noexcept {
+    if (!human || member<unsigned char>(human, 0x595) != 0 || !(member<float>(human, 0x1124) > 0.f) ||
+        !owned_locally(human) || !free_on_foot(human))
+        return false;
     // Same entry and options as the native character_ragdoll action. Its own
     // checks honor immunity, actor state, and the available ragdoll pool.
     using ApplyHit = unsigned char(__cdecl*)(Object, int, int, int, int, int, int, int);
@@ -216,8 +228,43 @@ bool request_on_foot_ragdoll(Object human, int duration_ms) noexcept {
 }
 } // namespace
 
-bool request_hit_ragdoll(Object human) noexcept {
-    return human && member<unsigned char>(human, 0x3cc) != 1 && request_on_foot_ragdoll(human, 1600);
+bool can_hold_wound(Object human) noexcept {
+    if (!npc(human)) return false;
+    const auto mode = member<unsigned char>(human, 0x595);
+    // SR2 can retain a live slot while blending into an explicit get-up (3).
+    return mode != 0 && mode != 3 && owned_locally(human) && free_on_foot(human);
+}
+
+bool request_hit_ragdoll(Object human, int duration_ms) noexcept {
+    return npc(human) && request_on_foot_ragdoll(human, duration_ms);
+}
+
+void allow_leg_wound_time(Object human, int duration_ms) noexcept {
+    // State 7/0x11 is the ordinary knockdown, before the get-up animation.
+    // As in human_apply_hit at 0x9ac68c, extend its ordinary recovery clock.
+    // SR2 separately manages emergencies, mission transitions and slot eviction.
+    if (!can_hold_wound(human) || member<unsigned char>(human, 0x591) != 7 ||
+        member<unsigned char>(human, 0x592) != 0x11 || member<unsigned char>(human, 0x595) != 1 ||
+        member<int>(human, 0xae8) < 0)
+        return;
+    const auto timer = human + 0xae8;
+    const auto remaining_time = address(0xbdd260);
+    const auto set_time = address(0xbdd100);
+    int remaining;
+    // clang-format off
+    __asm {
+        mov eax, timer
+        call remaining_time
+        mov remaining, eax
+    }
+    if (remaining < duration_ms) {
+        __asm {
+            mov ecx, timer
+            mov eax, duration_ms
+            call set_time
+        }
+    }
+    // clang-format on
 }
 
 std::uint32_t request_player_ragdoll() noexcept {

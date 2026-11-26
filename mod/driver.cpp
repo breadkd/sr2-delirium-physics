@@ -34,6 +34,13 @@ struct PoseSample {
     std::array<Frame, 21> parts{};
     std::vector<float> local_pose;
 };
+struct WoundMark {
+    int bone{-1}, midpoint{-1};
+    Vec offset{}, normal{};
+};
+struct SurfacePoint {
+    Vec at{}, normal{};
+};
 struct Slot {
     Ragdoll instance{};
     std::array<Proxy, 11> proxies{};
@@ -42,7 +49,7 @@ struct Slot {
     bool controlled{}, dead{}, in_water{}, high_fall{}, on_fire{};
     unsigned floor_corrections{};
     bool reported_chassis{}, reported_wheel_ray{}, reported_wheel_cast{};
-    unsigned steps{}, rendered{};
+    unsigned steps{}, rendered{}, wound_ticks{};
     float retry_after{};
     float contact_log_delay{};
     float reported_velocity_change{};
@@ -51,7 +58,8 @@ struct Slot {
     pose::Rig rig;
     PoseSample previous, current;
     unsigned sample_ticks{1};
-    std::vector<float> local_pose, world_pose;
+    std::vector<float> local_pose, world_pose, wound_frames;
+    WoundMark wound_mark;
 };
 constexpr std::array<int, 21> source_part{0,  1,  2,  2,  4,  5,  5,  9,  9,  9, 9,
                                           12, 12, 14, 14, 15, 15, 18, 18, 19, 19};
@@ -81,6 +89,11 @@ struct PendingHits {
     float elapsed{};
 };
 std::map<std::uint32_t, PendingHits> hits_by_owner;
+
+// A shin can be out of reach until the hips and knees have folded.
+constexpr int leg_wound_ms = 4300;
+constexpr int upper_wound_ms = 2300;
+constexpr float high_fall_vertical_speed = -6.f;
 
 void note(const char* event, const Slot& slot, const char* detail = "") noexcept {
     char line[512];
@@ -144,13 +157,13 @@ Frame part_frame(NmAgent* actor, int part) {
     return f;
 }
 Vec point(const Transform& t) { return {t.axis[3][0], t.axis[3][1], t.axis[3][2]}; }
-Vec point_in_world(const Transform& t, Vec local) {
-    Vec result = point(t);
+Vec apply_axes(const Transform& t, Vec local, Vec result = {}) {
     for (int j = 0; j < 3; ++j)
         for (int i = 0; i < 3; ++i)
             result[i] += t.axis[j][i] * local[j];
     return result;
 }
+Vec point_in_world(const Transform& t, Vec local) { return apply_axes(t, local, point(t)); }
 
 void set_part_velocity(NmAgent* actor, int part, const Frame& frame, Vec velocity, Vec spin) {
     if (!finite(velocity) || !finite(spin) ||
@@ -365,6 +378,7 @@ void read_game_impulses(Slot& slot) {
     if (burning_now && !slot.on_fire) {
         if (nm_agent_task_on_fire(actor, solver->scene(), health) < 0)
             throw std::runtime_error("Delirium rejected the fire reaction");
+        nm_agent_hold_wound(actor, nullptr, 0, nullptr, nullptr, 0.f);
         note("Delirium fire reaction", slot);
     } else if (slot.on_fire) {
         nm_agent_set_on_fire(actor, burning_now, health);
@@ -379,22 +393,128 @@ void read_game_impulses(Slot& slot) {
     }
 }
 
+WoundMark mark_for(const pose::Rig& rig, const hit_events::Gunshot& shot) {
+    if (shot.bone < 0 || shot.bone >= 21) return {};
+    const auto index = [&](int part) {
+        const auto bone = std::find(rig.parts.begin(), rig.parts.end(), part);
+        return bone == rig.parts.end() ? -1 : static_cast<int>(bone - rig.parts.begin());
+    };
+    // The shot reader locates virtual spine part 8 between Spine and Spine1,
+    // using Spine's axes. The other marks attach directly to a named bone.
+    return {index(shot.bone == 8 ? 7 : shot.bone), shot.bone == 8 ? index(9) : -1,
+            shot.bone_local, shot.normal_local};
+}
+
+std::optional<SurfacePoint> sample_wound_pose(Slot& slot, NmAgent* actor) {
+    // SR2 skins the arms at their original bone lengths. The physical hand
+    // can sit several centimetres away from the skinned palm as the elbow folds.
+    slot.wound_frames.resize(slot.world_pose.size());
+    std::string error;
+    const int hip = solver->pose(slot.instance.owner, slot.local_pose, error);
+    if (hip < 0 || !pose::world_frames(slot.rig, slot.local_pose.data(), slot.local_pose.size(), hip,
+                                      slot.wound_frames.data(), slot.wound_frames.size()))
+        return std::nullopt;
+    auto left = pose::palm_center(slot.rig, slot.wound_frames, true);
+    auto right = pose::palm_center(slot.rig, slot.wound_frames, false);
+    if (left) *left = to_sdk(*left);
+    if (right) *right = to_sdk(*right);
+    nm_agent_set_wound_palms(actor, left ? left->data() : nullptr, right ? right->data() : nullptr);
+    const auto& mark = slot.wound_mark;
+    if (mark.bone < 0) return std::nullopt;
+    Frame sdk_frame;
+    pose::change_frame_basis(slot.wound_frames.data() + 7 * mark.bone, sdk_frame.data());
+    auto transform = native_transform(sdk_frame);
+    if (mark.midpoint >= 0) {
+        const auto* other = slot.wound_frames.data() + 7 * mark.midpoint;
+        for (int axis = 0; axis < 3; ++axis)
+            transform.axis[3][axis] = std::lerp(transform.axis[3][axis], other[axis], .5f);
+    }
+    return SurfacePoint{to_sdk(point_in_world(transform, mark.offset)),
+                        to_sdk(apply_axes(transform, mark.normal))};
+}
+
+void track_wounds() {
+    for (auto& slot : slots) {
+        if (!slot.controlled || slot.dead || slot.wound_frames.empty())
+            continue;
+        auto* actor = solver->actor(slot.instance.owner);
+        if (!native::can_hold_wound(slot.instance.human))
+            nm_agent_hold_wound(actor, nullptr, 0, nullptr, nullptr, 0.f);
+        if (nm_agent_wound_state(actor, nullptr, nullptr, nullptr, nullptr) != 1) {
+            if (slot.wound_ticks) {
+                char detail[48];
+                std::snprintf(detail, sizeof(detail), "solver_ticks=%u", slot.wound_ticks);
+                note("Delirium wound released", slot, detail);
+            }
+            slot.wound_ticks = 0;
+            slot.wound_frames.clear();
+            slot.wound_mark = {};
+            continue;
+        }
+        if (auto mark = sample_wound_pose(slot, actor))
+            nm_agent_set_wound_target(actor, mark->at.data(), mark->normal.data());
+        ++slot.wound_ticks;
+        if (slot.wound_ticks == 60 || slot.wound_ticks == 120) {
+            Vec at{}, palm{};
+            int hand = -1;
+            if (nm_agent_wound_state(actor, nullptr, &hand, at.data(), palm.data()) == 1) {
+                const auto gap = subtract(palm, at);
+                char detail[96];
+                std::snprintf(detail, sizeof(detail), "solver_ticks=%u hand=%d palm_gap_m=%.3f",
+                              slot.wound_ticks, hand, std::hypot(gap[0], gap[1], gap[2]));
+                note("Delirium wound hold", slot, detail);
+            }
+        }
+    }
+}
+
 void play_hit(Slot& slot, const Hit& hit, std::optional<std::uint64_t> admitted_by_shot) {
     auto* actor = solver->actor(slot.instance.owner);
     if (const auto* shot = std::get_if<hit_events::Gunshot>(&hit)) {
         const bool supply_push = admitted_by_shot == shot->order;
-        if (hit_events::react(*shot, actor, solver->scene(), supply_push)) {
-            char detail[120];
-            std::snprintf(detail, sizeof(detail), "set=%s standing_point_push_Ns=%.3f", shot->set,
-                          supply_push ? shot->task_force : 0.f);
-            note("Delirium gunshot reaction", slot, detail);
+        hit_events::ShotLocation location{};
+        if (!hit_events::react(*shot, actor, solver->scene(), supply_push, &location,
+                               solver->capsules(slot.instance.owner)))
+            return;
+        bool holding = false;
+        int hand = -1;
+        int wound_part = location.part;
+        SurfacePoint wound{location.at, location.normal};
+        Vec center{}, speed{};
+        if (location.part >= 0 && native::can_hold_wound(slot.instance.human) && !native::burning(slot.instance) &&
+            nm_agent_is_burning(actor) == 0 && nm_agent_in_water(actor) == 0 &&
+            nm_agent_get_com(actor, center.data(), speed.data()) == 0 && speed[2] >= high_fall_vertical_speed) {
+            slot.wound_mark = mark_for(slot.rig, *shot);
+            if (auto mark = sample_wound_pose(slot, actor)) {
+                wound = *mark;
+                wound_part = shot->bone;
+            }
+            const bool leg = wound_part >= 1 && wound_part <= 6;
+            const float seconds = (leg ? leg_wound_ms : upper_wound_ms) / 1000.f;
+            holding = nm_agent_hold_wound(actor, solver->scene(), wound_part, wound.at.data(),
+                                          wound.normal.data(), seconds) == 0;
+            if (holding) {
+                slot.wound_ticks = 0;
+                nm_agent_wound_state(actor, nullptr, &hand, nullptr, nullptr);
+            }
+            if (holding && leg)
+                native::allow_leg_wound_time(slot.instance.human, leg_wound_ms);
         }
+        char detail[224];
+        std::snprintf(detail, sizeof(detail),
+                      "set=%s standing_point_push_Ns=%.3f part=%d region=%d source=%s hold=%d wound=(%.3f,%.3f,%.3f) mark_part=%d hand=%d",
+                      shot->set, supply_push ? shot->task_force : 0.f, location.part, shot->region,
+                      location.source ? location.source : "unknown", int(holding),
+                      wound.at[0], wound.at[1], wound.at[2], wound_part, hand);
+        note("Delirium gunshot reaction", slot, detail);
     } else {
         const auto& impact = std::get<impact_context::Event>(hit);
-        if (impact_context::react(impact, actor, solver->scene()))
+        if (impact_context::react(impact, actor, solver->scene())) {
+            nm_agent_hold_wound(actor, nullptr, 0, nullptr, nullptr, 0.f);
             note(impact.kind == impact_context::Kind::melee ? "Delirium melee reaction"
                                                             : "Delirium explosion reaction",
                  slot);
+        }
     }
 }
 
@@ -447,7 +567,14 @@ void deliver_hits(const std::array<Ragdoll, 12>& snapshots, float seconds) {
                     return doll.human == human && doll.owner == it->first;
                 });
             if (!native_started) {
-                if (!native::request_hit_ragdoll(human)) {
+                int duration_ms = 1600;
+                for (const auto& hit : pending.hits) {
+                    if (const auto* queued_shot = std::get_if<hit_events::Gunshot>(&hit)) {
+                        const int wound_ms = hit_events::is_leg_hit(*queued_shot) ? leg_wound_ms : upper_wound_ms;
+                        duration_ms = std::max(duration_ms, wound_ms + 200);
+                    }
+                }
+                if (!native::request_hit_ragdoll(human, duration_ms)) {
                     it = hits_by_owner.erase(it);
                     continue;
                 }
@@ -613,6 +740,8 @@ void update_contact_reactions(Slot& slot) {
     const bool floating = nm_agent_in_water(actor) == 1;
     if (floating != slot.in_water) {
         slot.in_water = floating;
+        if (floating)
+            nm_agent_hold_wound(actor, nullptr, 0, nullptr, nullptr, 0.f);
         char detail[100];
         std::snprintf(detail, sizeof(detail), "surface_y_m=%.3f pelvis_y_m=%.3f", slot.water_level,
                       hip_position(slot.instance)[1]);
@@ -620,13 +749,18 @@ void update_contact_reactions(Slot& slot) {
     }
     if (slot.dead)
         return;
-    if (!floating && !slot.high_fall && !nm_agent_task_running(actor)) {
+    if (!floating && (!slot.high_fall || !slot.wound_frames.empty())) {
         Vec center{}, speed{};
-        if (nm_agent_get_com(actor, center.data(), speed.data()) == 0 && speed[2] < -6.f) {
-            if (nm_agent_task_high_fall(actor, solver->scene(), nullptr, local_player(slot.instance)) < 0)
-                throw std::runtime_error("Delirium rejected high fall");
-            slot.high_fall = true;
-            note("Delirium high fall", slot);
+        if (nm_agent_get_com(actor, center.data(), speed.data()) == 0 && speed[2] < high_fall_vertical_speed) {
+            const bool holding = nm_agent_wound_state(actor, nullptr, nullptr, nullptr, nullptr) == 1;
+            if (!slot.high_fall && (!nm_agent_task_running(actor) || holding)) {
+                if (nm_agent_task_high_fall(actor, solver->scene(), nullptr, local_player(slot.instance)) < 0)
+                    throw std::runtime_error("Delirium rejected high fall");
+                slot.high_fall = true;
+                note("Delirium high fall", slot);
+            }
+            if (holding)
+                nm_agent_hold_wound(actor, nullptr, 0, nullptr, nullptr, 0.f);
         }
     }
     // Delirium uses a living character's 100..200 health scale to choose its
@@ -798,7 +932,7 @@ void after_havok(float seconds) noexcept {
             return;
         std::string error;
         unsigned ticks = 0;
-        if (!solver->advance(seconds, error, &ticks, apply_player_contacts))
+        if (!solver->advance(seconds, error, &ticks, apply_player_contacts, track_wounds))
             throw std::runtime_error(error);
         const float fraction = solver->interpolation_fraction();
         for (unsigned i = 0; i < slots.size(); ++i) {

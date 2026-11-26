@@ -31,7 +31,21 @@ struct Gunshot {
     bool was_ragdolled{};
     float task_force{50.f};
     std::uint64_t order{};
+    int part{-1}, region{};
+    // Impact offset (metres) and outward direction in the struck SR2 bone's axes.
+    native::Vec bone_local{}, normal_local{};
+    // Anatomical landmark in the shot reader's part map, or -1 when unavailable.
+    int bone{-1};
+    native::Vec normal{};
 };
+
+struct ShotLocation {
+    int part{-1};
+    native::Vec at{}, local{}, normal{};
+    const char* source{};
+};
+
+inline bool is_leg_hit(const Gunshot& shot) noexcept { return shot.part >= 1 && shot.part <= 6; }
 
 bool supported() noexcept;
 bool install() noexcept;
@@ -40,7 +54,8 @@ bool next_shot(Gunshot& out) noexcept;
 // Supply the Playroom point impulse only for the exact shot that caused this
 // mod to request a new SR2 ragdoll after the native shot had already finished.
 bool react(const Gunshot& shot, NmAgent* agent, const NmWorld* scene,
-           bool supply_point_push = false) noexcept;
+           bool supply_point_push = false, ShotLocation* location = nullptr,
+           std::span<const std::array<float, 2>> fitted_capsules = {}) noexcept;
 
 // Snapshot the original dynamic mass before changing the body's motion type.
 Binding capture(native::Object body, int part) noexcept;
