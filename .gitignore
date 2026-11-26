@@ -1,0 +1,11 @@
+/.work/
+/rea-ghidra-*/
+/build/
+/out/
+/dist/
+/.vs/
+/target/
+/SR2Delirium.ini
+character.xrt
+build.txt
+taskparams.txt
