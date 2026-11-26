@@ -57,8 +57,8 @@ function New-VerifiedZip($Table,[string]$Path) {
     } finally { if ([IO.File]::Exists($tmp)) { [IO.File]::Delete($tmp) } }
 }
 
-Check-Win32 $Asi @('InitializeASI','delirium_physics.dll')
-Check-Win32 $dll @('nm_world_step_agents','nm_rig_pose','nm_unlock','nm_agent_get_capsule_transforms')
+Check-Win32 $Asi @('InitializeASI','delirium_physics.dll','nm_agent_hold_wound','nm_agent_set_wound_palms','nm_agent_set_wound_target')
+Check-Win32 $dll @('nm_world_step_agents','nm_rig_pose','nm_unlock','nm_agent_get_capsule_transforms','nm_agent_hold_wound','nm_agent_set_wound_palms','nm_agent_set_wound_target','nm_agent_wound_state')
 $binary = [ordered]@{}
 Add-File $binary 'scripts/SR2Delirium.asi' $Asi
 Add-File $binary 'delirium_physics.dll' $dll
@@ -73,10 +73,11 @@ foreach ($name in 'LICENSE','.gitignore','CMakeLists.txt') { Add-File $source $n
 if (Test-Path -LiteralPath (Join-Path $project 'README.md')) { Add-File $source 'README.md' (Join-Path $project 'README.md') }
 foreach ($area in 'engine','host','mod','pose','packaging') {
     foreach ($file in (Get-ChildItem -LiteralPath (Join-Path $project $area) -File | Sort-Object Name)) {
-        if ($file.Extension -in '.cpp','.hpp','.def','.ps1','.md' -or $file.Name -in 'CMakeLists.txt','LICENSE-Delirium','LICENSE-mutants','sr2-sdk.patch') {
+        if ($file.Extension -in '.cpp','.hpp','.def','.ps1','.md','.cs','.manifest' -or $file.Name -in 'CMakeLists.txt','LICENSE-Delirium','LICENSE-mutants','sr2-sdk.patch') {
             Add-File $source "$area/$($file.Name)" $file.FullName
         }
     }
 }
 New-VerifiedZip $source (Join-Path $OutputDir 'SR2Delirium-Source.zip')
 New-VerifiedZip $binary (Join-Path $OutputDir 'SR2Delirium-Win32.zip')
+& (Join-Path $PSScriptRoot 'New-Installer.ps1') -Package (Join-Path $OutputDir 'SR2Delirium-Win32.zip') -Output (Join-Path $OutputDir 'SR2Delirium-Setup.exe')

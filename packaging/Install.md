@@ -1,5 +1,16 @@
 # Saints Row 2 Delirium installation
 
+### Windows installer
+
+1. Install a supported Steam copy of Saints Row 2 and your own GTA IV for PC, version **1.2.0.59** or **1.0.8.0**. Close Saints Row 2 before running setup.
+2. Open **SR2Delirium-Setup.exe** on Windows 10 or 11. Check the detected game folders, or click **Browse** to select the corresponding game executable. [Download the Windows installer](https://github.com/breadkd/sr2-delirium-physics/releases/latest/download/SR2Delirium-Setup.exe)
+3. Click **Install**. Setup checks the x86 Visual C++ runtime, prepares your GTA IV data and adds the verified ASI loader if needed. The first character-data download is about 159 MiB. Windows may request permission to install the runtime or write to a protected game directory.
+4. Once setup reports **Installed**, start SR2 and press **F10** on foot in single-player.
+
+To upgrade an installer-managed copy, open the new EXE and choose **Update / repair**. Choose **Remove** to uninstall recorded mod files. Edited settings, pre-existing loaders and private character data are preserved. If you previously copied the mod files by hand, setup will identify any conflicting file by name. Back up the old mod files before moving those files out of the game folder and retrying.
+
+### Portable ZIP
+
 Extract the binary ZIP to its own folder and open PowerShell there. Close Saints Row 2 before installing or removing the mod.
 
 To update an installer-managed copy, run `Manage-Mod.ps1` from the new ZIP with the same game directory. For a manual update, replace both `scripts\SR2Delirium.asi` and `delirium_physics.dll` together. The on-foot player collision uses a function in the bundled physics DLL.

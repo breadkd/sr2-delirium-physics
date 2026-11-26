@@ -5,6 +5,8 @@ param(
     [Parameter(ParameterSetName='Install')][string]$Data,
     [Parameter(ParameterSetName='Install')][switch]$InstallLoader,
     [Parameter(ParameterSetName='Install')][string]$LoaderArchive,
+    [Parameter(ParameterSetName='Install')][switch]$PreparedDataOnly,
+    [Parameter(ParameterSetName='Check',Mandatory)][switch]$CheckGame,
     [Parameter(ParameterSetName='Remove',Mandatory)][switch]$Uninstall
 )
 
@@ -15,6 +17,13 @@ $scripts = Join-Path $game 'scripts'
 $allowed = @('scripts/SR2Delirium.asi','delirium_physics.dll','SR2Delirium.ini','dinput8.dll')
 
 function Digest([string]$File) { (Get-FileHash -Algorithm SHA256 -LiteralPath $File).Hash }
+if (!$Uninstall) {
+    $supported = '7D119931C7356A534F7A1B903DD6F920E417249D128438E939EDB35B0DC2F244','473FA71D11A9873165D0F56CD88AF448D0D4398120C83AC29547033E80BEE422'
+    if ($supported -notcontains (Digest (Join-Path $game 'SR2_pc.exe'))) {
+        throw 'This build requires a supported Saints Row 2 Steam executable. Check the selected game folder.'
+    }
+    if ($CheckGame) { return }
+}
 function Reject-Link([string]$File) {
     if ((Test-Path -LiteralPath $File) -and ((Get-Item -Force -LiteralPath $File).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
         throw "Select the physical installation path. Linked entry: $File"
@@ -142,13 +151,6 @@ try {
         return
     }
 
-    $supportedExecutables = @(
-        '7D119931C7356A534F7A1B903DD6F920E417249D128438E939EDB35B0DC2F244'
-        '473FA71D11A9873165D0F56CD88AF448D0D4398120C83AC29547033E80BEE422'
-    )
-    if ($supportedExecutables -notcontains (Digest (Join-Path $game 'SR2_pc.exe'))) {
-        throw 'This build requires a supported Saints Row 2 Steam executable.'
-    }
     $sources = [ordered]@{}
     foreach ($name in @('delirium_physics.dll','scripts/SR2Delirium.asi')) {
         $sources[$name] = (Get-Item -LiteralPath (Join-Path $PSScriptRoot $name)).FullName
@@ -211,7 +213,10 @@ try {
         $file = Join-Path $Data $_
         !(Test-Path -LiteralPath $file -PathType Leaf) -or (Get-Item -LiteralPath $file).Length -eq 0
     }
-    if ($missing) { & (Join-Path $PSScriptRoot 'prepare-data.ps1') -GtaIV $GtaIV -OutputDir $Data }
+    if ($missing) {
+        if ($PreparedDataOnly) { throw 'The prepared GTA IV data is incomplete. Run setup again to prepare it.' }
+        & (Join-Path $PSScriptRoot 'prepare-data.ps1') -GtaIV $GtaIV -OutputDir $Data
+    }
     Set-Receipt $pending $madeScripts
     $null = [IO.Directory]::CreateDirectory($scripts)
     # Publish the ASI after the DLL and configuration it uses.
