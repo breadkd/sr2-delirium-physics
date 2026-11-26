@@ -1,0 +1,324 @@
+diff --git a/crates/delirium-sdk/include/delirium_physics.h b/crates/delirium-sdk/include/delirium_physics.h
+index e67c2504f65179cb04a8870aa4a75a6b571d81e9..0efe4cb21c31b3caece223a0bef1b2c8a42546cf 100644
+--- a/crates/delirium-sdk/include/delirium_physics.h
++++ b/crates/delirium-sdk/include/delirium_physics.h
+@@ -167,6 +167,9 @@ NM_API int32_t nm_agent_part_count(const NmAgent* a);
+ NM_API int32_t nm_agent_get_part_transform(const NmAgent* a, int32_t i, float* pos, float* rot);
+ /* Every part's frame: 7 floats each (x, y, z, qx, qy, qz, qw) into `out` (room for `parts` of them). */
+ NM_API int32_t nm_agent_get_part_transforms(const NmAgent* a, float* out, int32_t parts);
++/* Collision frames including the game's per-part shape orientation, in the same
++   seven-float layout. The capsule axis follows local Y. */
++NM_API int32_t nm_agent_get_capsule_transforms(const NmAgent* a, float* out, int32_t parts);
+ NM_API int32_t nm_agent_get_part_velocity(const NmAgent* a, int32_t i, float* vel, float* angvel);
+ /* Part `i`'s state (world position and rotation of its capsule frame, velocity, spin). FOLLOW: from the host's ragdoll, every part every step. LEAD (any mode): moves the part there at once, e.g. every part onto nm_build_part_frame right after nm_agent_create, before nm_rig_create. */
+ NM_API int32_t nm_agent_set_part_state(NmAgent* a, int32_t i, const float* pos, const float* rot, const float* vel, const float* angvel);
+diff --git a/crates/delirium-sdk/src/lib.rs b/crates/delirium-sdk/src/lib.rs
+index 499d0cd739b7241269dba53c13bf1810dcff0dfa..318c3cce0725114f15cfe56edaa97f002ee2f2a9 100644
+--- a/crates/delirium-sdk/src/lib.rs
++++ b/crates/delirium-sdk/src/lib.rs
+@@ -199,10 +199,10 @@ pub unsafe extern "C" fn nm_part_name(i: i32, buf: *mut c_char, len: i32) -> i32
+     }
+ }
+ 
+-pub struct NmWorld(Collision, Vec<Obstacle>, Units, std::sync::Mutex<Bodies>, Vec<i32>);
++pub struct NmWorld(Collision, Vec<Obstacle>, Units, std::sync::Mutex<Bodies>, Vec<i32>, u64);
+ 
+ #[derive(Default)]
+-struct Bodies(u64, Vec<(usize, u64, Vec<delirium::ragdoll::Capsule>, bool)>);
++struct Bodies(u64, Stepped);
+ 
+ #[derive(Clone, Copy, Debug)]
+ struct Units(f32);
+@@ -224,7 +224,7 @@ impl Units {
+ 
+ #[unsafe(no_mangle)]
+ pub extern "C" fn nm_world_create() -> *mut NmWorld {
+-    let w = Box::into_raw(Box::new(NmWorld(Collision::default(), vec![], Units(1.0), Default::default(), vec![])));
++    let w = Box::into_raw(Box::new(NmWorld(Collision::default(), vec![], Units(1.0), Default::default(), vec![], 0)));
+     WORLDS.lock().unwrap_or_else(|e| e.into_inner()).push(w as usize);
+     w
+ }
+@@ -263,6 +263,7 @@ pub unsafe extern "C" fn nm_world_set_mesh(w: *mut NmWorld, id: i32, positions:
+     }
+     if let Some(w) = unsafe { w.as_mut() } && count == 0 {
+         w.0.remove_chunk(id as u64);
++        w.5 = w.5.wrapping_add(1);
+         return 0;
+     }
+     unsafe { put_mesh(w, Some(id as u64), positions, vertices, triangles, count, materials) }
+@@ -290,6 +291,7 @@ unsafe fn put_mesh(w: *mut NmWorld, key: Option<u64>, positions: *const f32, ver
+         }
+         None => w.0.add(&p, &t, &m),
+     }
++    w.5 = w.5.wrapping_add(1);
+     0
+ }
+ 
+@@ -778,7 +780,7 @@ fn tuned(a: &mut NmAgent, tune: &[(&'static str, f32)]) {
+     if tune.is_empty() {
+         return;
+     }
+-    let w = NmWorld(Collision::default(), vec![], a.u, Default::default(), vec![]);
++    let w = NmWorld(Collision::default(), vec![], a.u, Default::default(), vec![], 0);
+     for (m, ps) in tune_msgs(tune) {
+         send(a, &w, m, &ps);
+     }
+@@ -938,6 +940,7 @@ pub struct NmAgent {
+ 
+ #[derive(Default)]
+ struct More {
++    terrain_revision: u64,
+     alone: bool,
+     warped: bool,
+     partial: Option<delirium::partial::Partial>,
+@@ -1062,7 +1065,7 @@ pub unsafe extern "C" fn nm_agent_step(a: *mut NmAgent, w: *const NmWorld, dt: f
+     agent_step(a, w, dt, None)
+ }
+ 
+-type Stepped = Vec<(usize, u64, Vec<delirium::ragdoll::Capsule>, bool)>;
++type Stepped = Vec<(usize, u64, Vec<delirium::ragdoll::Capsule>, bool, bool)>;
+ 
+ #[unsafe(no_mangle)]
+ pub unsafe extern "C" fn nm_world_step_agents(w: *const NmWorld, agents: *const *mut NmAgent, count: i32, dt: f32, threads: i32) -> i32 {
+@@ -1168,6 +1171,7 @@ fn step_agent(a: &mut NmAgent, w: &NmWorld, dt: f32, before: Option<&Stepped>) -
+         (t.translation - d, t.translation + d, p.radius, a.agent.doll.motion(k).0, true)
+     }).collect();
+     let burning = a.fire.as_ref().is_some_and(|f| f.1);
++    let quiet = quiet_dead(a);
+     let mut b = w.3.lock().unwrap_or_else(|e| e.into_inner());
+     let now = b.0;
+     if a.more.alone || a.more.warped {
+@@ -1175,8 +1179,8 @@ fn step_agent(a: &mut NmAgent, w: &NmWorld, dt: f32, before: Option<&Stepped>) -
+         return r;
+     }
+     match b.1.iter_mut().find(|e| e.0 == me) {
+-        Some(e) => (e.1, e.2, e.3) = (now, caps, burning),
+-        None => b.1.push((me, now, caps, burning)),
++        Some(e) => (e.1, e.2, e.3, e.4) = (now, caps, burning, quiet),
++        None => b.1.push((me, now, caps, burning, quiet)),
+     }
+     r
+ }
+@@ -1431,6 +1435,14 @@ fn look_hit(a: &mut NmAgent, w: &NmWorld, at: Vec3) {
+ }
+ 
+ fn step_in(a: &mut NmAgent, w: &NmWorld, dt: f32, others: &[delirium::ragdoll::Capsule]) -> i32 {
++    if a.more.terrain_revision != w.5 {
++        a.more.terrain_revision = w.5;
++        if a.agent.doll.refresh_static_contacts(&w.0) {
++            a.still = 0.0;
++            a.nearly = 0.0;
++        }
++        for (_, doll, _, _) in &mut a.cuts { doll.refresh_static_contacts(&w.0); }
++    }
+     if resting(a, w) {
+         a.clock += dt as f64 * 1000.0;
+         return 0;
+@@ -1639,6 +1651,24 @@ pub unsafe extern "C" fn nm_agent_get_part_transforms(a: *const NmAgent, out: *m
+     n
+ }
+ 
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn nm_agent_get_capsule_transforms(a: *const NmAgent, out: *mut f32, parts: i32) -> i32 {
++    let a = agent_ref!(a);
++    if out.is_null() { return fail(NM_E_ARG, "null out") }
++    let n = (parts.max(0) as usize).min(a.build.parts.len());
++    let put = |i: usize, t: Transform| unsafe {
++        put3(out.add(i * 7), t.translation * a.u.len());
++        put4(out.add(i * 7 + 3), t.rotation);
++    };
++    for (i, t) in a.agent.doll.capsules().take(n).enumerate() { put(i, t); }
++    for (_, doll, _, indices) in &a.cuts {
++        for (&i, t) in indices.iter().zip(doll.capsules()) {
++            if i < n { put(i, t); }
++        }
++    }
++    n as i32
++}
++
+ #[unsafe(no_mangle)]
+ pub unsafe extern "C" fn nm_agent_get_part_velocity(a: *const NmAgent, i: i32, vel: *mut f32, angvel: *mut f32) -> i32 {
+     let a = agent_ref!(a);
+@@ -2372,14 +2402,24 @@ pub unsafe extern "C" fn nm_agent_get_lying(a: *const NmAgent, head: *mut f32, f
+     a.still * a.u.time()
+ }
+ 
+-fn resting(a: &NmAgent, w: &NmWorld) -> bool {
++fn quiet_dead(a: &NmAgent) -> bool {
+     if !a.dead || a.still < 2.0 || a.mode == NM_MODE_FOLLOW || a.shot.is_some() || a.blast.is_some() || a.fire.is_some() {
+         return false;
+     }
++    // The centre can be stationary while a falling arm or spinning leg is moving.
++    !a.agent.doll.capsules().zip(&a.build.parts).enumerate().any(|(k, (t, part))| {
++        let (v, w) = a.agent.doll.motion(k);
++        let tip = w.cross(t.rotation * Vec3::Y * part.half);
++        (v + tip).length_squared().max((v - tip).length_squared()) > 0.2 * 0.2
++    })
++}
++
++fn resting(a: &NmAgent, w: &NmWorld) -> bool {
++    if !quiet_dead(a) { return false }
+     let pelvis = a.agent.doll.frames().next().unwrap_or_default().translation;
+     let me = a as *const NmAgent as usize;
+     !w.1.iter().any(|o| (o.vel.length_squared() > 1e-4 || o.spin.length_squared() > 1e-4) && o.at.distance(pelvis) < 3.0 + o.half.length())
+-        && (a.more.alone || !w.3.lock().unwrap_or_else(|e| e.into_inner()).1.iter().filter(|e| e.0 != me)
++        && (a.more.alone || !w.3.lock().unwrap_or_else(|e| e.into_inner()).1.iter().filter(|e| e.0 != me && !e.4)
+             .any(|e| e.2.iter().any(|c| c.0.distance(pelvis).min(c.1.distance(pelvis)) < 1.5 + c.2)))
+ }
+ 
+@@ -3327,7 +3367,7 @@ pub unsafe extern "C" fn nm_agent_task_brace_control(a: *mut NmAgent, w: *const
+ #[unsafe(no_mangle)]
+ pub unsafe extern "C" fn nm_agent_car_hit(a: *mut NmAgent, w: *const NmWorld, health: f32, agility: i32, player_driver: i32, damage: *mut f32, hit_box: *mut i32) -> i32 {
+     use delirium::bump::{self, Kind, Task, Thing};
+-    let a = agent!(a);
++    let Some(a) = (unsafe { a.as_mut() }) else { return fail(NM_E_ARG, "null agent") };
+     let Some(w) = (unsafe { w.as_ref() }) else { return fail(NM_E_ARG, "null world") };
+     let Some((k, sum, at, _)) = a.car.0.filter(|h| h.3 >= 8.0 / 60.0 - 1e-4) else { return 0 };
+     a.car = (None, 0.0);
+@@ -3346,6 +3386,8 @@ pub unsafe extern "C" fn nm_agent_car_hit(a: *mut NmAgent, w: *const NmWorld, he
+                           gun: false, place: d.frames().next().map_or(at, |f| f.translation), vel: Vec3::ZERO, standing_on: None };
+     let mut rand = RAND.lock().unwrap_or_else(|e| e.into_inner());
+     let Some((amount, _)) = bump::damage(&ped, &imp, &mut rand).filter(|d| d.0 >= 1.0) else { return 0 };
++    a.still = 0.0;
++    a.nearly = 0.0;
+     let place = w.1.get(k as usize).map_or(at, |o| o.centre);
+     let around = bump::Around { touching: vec![other], player: player_driver.then_some(bump::Player { thing: other, place, in_car: true }),
+                                 blend: None, sit: None, die: None, accepts: true };
+@@ -3551,9 +3593,13 @@ const WET_OUT: f32 = 0.9;
+ 
+ #[unsafe(no_mangle)]
+ pub unsafe extern "C" fn nm_agent_set_water(a: *mut NmAgent, w: *const NmWorld, level: f32) -> i32 {
+-    let a = agent!(a);
++    let Some(a) = (unsafe { a.as_mut() }) else { return fail(NM_E_ARG, "null agent") };
+     let Some(w) = (unsafe { w.as_ref() }) else { return fail(NM_E_ARG, "null world") };
+-    a.water.0 = level.is_finite().then(|| level / a.u.len());
++    let level = level.is_finite().then(|| level / a.u.len());
++    if a.water.0 == level { return 0 }
++    a.water.0 = level;
++    a.still = 0.0;
++    a.nearly = 0.0;
+     if a.water.0.is_none() && std::mem::take(&mut a.water.1) {
+         send(a, w, "buoyancy", &[("start", Value::Bool(false))]);
+     }
+diff --git a/crates/delirium/src/collision.rs b/crates/delirium/src/collision.rs
+index 6f8f3849b0e0c4c6177cbeccf0039f58d6814870..9a5ff1002c798953fb5b16d5d948045c54e32f3e 100644
+--- a/crates/delirium/src/collision.rs
++++ b/crates/delirium/src/collision.rs
+@@ -547,6 +547,37 @@ impl Collision {
+         }).collect()
+     }
+ 
++    pub(crate) fn contact_face(&self, (slot, id): (u32, u32)) -> Option<([Vec3; 3], u8, u8)> {
++        let chunk = self.chunks.get(slot as usize)?.as_ref()?;
++        let i = id as usize;
++        Some((*chunk.triangles.get(i)?, chunk.materials[i], chunk.flags[i]))
++    }
++
++    pub(crate) fn locate_contact_face(&self, prior: (u32, u32), face: ([Vec3; 3], u8, u8), at: Vec3) -> Option<(u32, u32)> {
++        // Native single-precision casts can move a vertex a few ulps at city coordinates.
++        const EPS: f32 = 0.0005;
++        let same = |id| self.contact_face(id).is_some_and(|(tri, material, flags)| {
++            material == face.1 && flags == face.2 && (0..3).any(|i|
++                (0..3).all(|j| tri[(i + j) % 3].distance_squared(face.0[j]) <= EPS * EPS))
++        });
++        if same(prior) { return Some(prior) }
++        let center = (face.0[0] + face.0[1] + face.0[2]) / 3.0;
++        if let Some(id) = self.cells.get(&(cell(center.x), cell(center.y))).into_iter().flatten().copied().find(|&id| same(id)) {
++            return Some(id);
++        }
++        // A resampled patch can choose another diagonal. Reuse the manifold only if
++        // the new mesh still covers the original contact on the same physical plane.
++        let normal = |t: [Vec3; 3]| (t[1] - t[0]).cross(t[2] - t[0]).try_normalize();
++        let n = normal(face.0)?;
++        let on_plane = at - n * (at - face.0[0]).dot(n);
++        let from = on_plane + n * 0.01;
++        // The original GJK point can sit on a neighbouring edge within its rounded
++        // contact margin. The new mesh itself must cover the projected point.
++        let (t, _, id) = self.hit(from, -n, 0.02, false)?;
++        let (tri, material, flags) = self.contact_face(id)?;
++        ((t - 0.01).abs() <= EPS && material == face.1 && flags == face.2 && normal(tri)?.dot(n) >= 0.9999).then_some(id)
++    }
++
+     pub fn poly_flags(&self, (slot, id): (u32, u32)) -> u8 {
+         self.chunks.get(slot as usize).and_then(|c| c.as_ref()).and_then(|c| c.flags.get(id as usize).copied()).unwrap_or(0)
+     }
+diff --git a/crates/delirium/src/ragdoll.rs b/crates/delirium/src/ragdoll.rs
+index c700cf87a36f8ec93a83e21d4387652173445be1..c9dd7199278c8324aaad32554416f07749df328e 100644
+--- a/crates/delirium/src/ragdoll.rs
++++ b/crates/delirium/src/ragdoll.rs
+@@ -1412,7 +1412,7 @@ fn elastic(e: f64) -> DVec3 {
+ fn BOX_MARGIN() -> f32 { delirium_data::kv!(51) }
+ 
+ #[derive(Clone, Copy)]
+-struct Held { local: Vec3, ground: Vec3, gap: f32, age: u16, m: u8, fl: u8, imp: Vec3, pimp: Vec3, n: Vec3, inst: u32, off: bool, world: Vec3, wc: Vec3, tri: (u32, u32) }
++struct Held { local: Vec3, ground: Vec3, gap: f32, age: u16, m: u8, fl: u8, imp: Vec3, pimp: Vec3, n: Vec3, inst: u32, off: bool, world: Vec3, wc: Vec3, tri: (u32, u32), face: Option<([Vec3; 3], u8, u8)> }
+ 
+ #[derive(Clone, Copy, Debug, Default)]
+ pub struct Touch {
+@@ -1538,7 +1538,7 @@ fn world_meet(world: &Collision, o: Vec3, shape: gjk::Shape, half: Vec3, tm: Mat
+                 let (back, world) = (t0 - o, q.a + t0);
+                 let local = tm.transpose() * (q.a + back - at);
+                 let ground = if rigid.is_some() { q.b + back - q.n * WORLD_MARGIN() + o } else { q.b + back + o };
+-                Held { local, ground, gap: q.dist, age: 0, m: 0, fl: 0, imp: Vec3::ZERO, pimp: Vec3::ZERO, n: q.n, inst: 0, off: false, world, wc: Vec3::ZERO, tri: (0, 0) }
++                Held { local, ground, gap: q.dist, age: 0, m: 0, fl: 0, imp: Vec3::ZERO, pimp: Vec3::ZERO, n: q.n, inst: 0, off: false, world, wc: Vec3::ZERO, tri: (0, 0), face: None }
+             };
+             let frame = |m: Mat3, at: Vec3| crate::bvh::Frame { rows: [m.x_axis, m.y_axis, m.z_axis], t: at + o };
+             let mut found: Vec<(Held, crate::collision::Poly, Option<(Vec3, gjk::Shape, Mat3, [Vec3; 4])>)> = world.tris_in_part(x.min(last) + o - reach, x.max(last) + o + reach,
+@@ -1596,7 +1596,7 @@ fn world_meet(world: &Collision, o: Vec3, shape: gjk::Shape, half: Vec3, tm: Mat
+                 if rigid.is_none() && careful && (leaving(h.local, dirs[0]) || !across_ok(h.ground, h.n)) {
+                     return None;
+                 }
+-                Some((Held { m, fl: world.poly_flags(poly.first), inst, tri: poly.first, ..h }, poly, rigid.map(|_| (t0, tri, turn, pen))))
++                Some((Held { m, fl: world.poly_flags(poly.first), inst, tri: poly.first, face: world.contact_face(poly.first), ..h }, poly, rigid.map(|_| (t0, tri, turn, pen))))
+             }).collect();
+             found
+         };
+@@ -2823,6 +2823,26 @@ impl Ragdoll {
+         self.pending.clear();
+     }
+ 
++    /// A streamed mesh may replace a triangle in the same slot. Only contacts
++    /// whose supporting face changed lose their cached impulse.
++    pub fn refresh_static_contacts(&mut self, world: &Collision) -> bool {
++        let mut lost = false;
++        for held in &mut self.held {
++            held.retain_mut(|h| {
++                if let Some(id) = h.face.and_then(|face| world.locate_contact_face(h.tri, face, h.ground)) {
++                    h.tri = id;
++                    h.inst = id.0;
++                    true
++                } else {
++                    lost = true;
++                    false
++                }
++            });
++        }
++        if lost { self.wake(); }
++        lost
++    }
++
+     pub fn equalized_impulse(&mut self, k: usize, impulse: Vec3, at: Option<Vec3>, equalize: f32) {
+         let Some(b) = self.bodies.get(k) else { return };
+         let mean = self.mass() / self.bodies.len() as f32;
+@@ -3914,7 +3934,7 @@ impl Ragdoll {
+         };
+         if let Some((at_a, at_c, n, gap)) = found {
+             let into = |q: Mat3, v: Vec3| Vec3::new(v.vd(q.x_axis), v.vd(q.y_axis), v.vd(q.z_axis));
+-            let new = Held { local: into(qa, at_a - xa), ground: into(qc, at_c - xc), gap, age: 0, m: 0, fl: 0, imp: Vec3::ZERO, pimp: Vec3::ZERO, n, inst: 0, off: false, world: at_a, wc: at_c, tri: (0, 0) };
++            let new = Held { local: into(qa, at_a - xa), ground: into(qc, at_c - xc), gap, age: 0, m: 0, fl: 0, imp: Vec3::ZERO, pimp: Vec3::ZERO, n, inst: 0, off: false, world: at_a, wc: at_c, tri: (0, 0), face: None };
+             let swap = |h: &mut Vec<Held>| if flip { h.iter_mut().for_each(|r| std::mem::swap(&mut r.local, &mut r.ground)) };
+             swap(held);
+             let new = if flip { Held { local: new.ground, ground: new.local, ..new } } else { new };
+@@ -4218,7 +4238,11 @@ impl Ragdoll {
+                 self.tethers[k] = None;
+             }
+         }
+-        let moving = obstacles.iter().any(|o| o.vel.length() > 0.5 || o.spin.length() > 0.5);
++        let pelvis = self.bodies[0].x + self.o;
++        let moving = obstacles.iter().any(|o| (o.vel.length() > 0.5 || o.spin.length() > 0.5)
++            && o.at.distance(pelvis) < 3.0 + o.half.length())
++            || others.iter().any(|c| c.3.length_squared() > 0.04
++                && c.0.distance(pelvis).min(c.1.distance(pelvis)) < 1.5 + c.2);
+         if self.asleep && !moving && self.pending.is_empty() {
+             self.out.fill((Vec3::ZERO, Vec3::ZERO));
+             return None;
