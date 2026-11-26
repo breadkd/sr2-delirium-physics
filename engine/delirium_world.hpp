@@ -42,8 +42,10 @@ public:
                Reaction reaction, std::string& error);
     bool stop(ActorId id);
     bool react(ActorId id, Reaction reaction, std::string& error);
+    // The first callback samples host contacts once for the elapsed interval.
+    // The second observes the current solver pose before each fixed tick.
     bool advance(double game_seconds, std::string& error, unsigned* completed_ticks = nullptr,
-                 void (*before_steps)(unsigned ticks) = nullptr);
+                 void (*before_steps)(unsigned ticks) = nullptr, void (*before_tick)() = nullptr);
     float interpolation_fraction() const noexcept;
 
     // Returns the hip bone index or -1. Output is 4 local-rotation floats per

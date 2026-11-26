@@ -1,5 +1,5 @@
 diff --git a/crates/delirium-sdk/include/delirium_physics.h b/crates/delirium-sdk/include/delirium_physics.h
-index e67c2504f65179cb04a8870aa4a75a6b571d81e9..0efe4cb21c31b3caece223a0bef1b2c8a42546cf 100644
+index e67c2504f65179cb04a8870aa4a75a6b571d81e9..3f5c4a6c5b9bc887bc06286c63fafedbe82c0133 100644
 --- a/crates/delirium-sdk/include/delirium_physics.h
 +++ b/crates/delirium-sdk/include/delirium_physics.h
 @@ -167,6 +167,9 @@ NM_API int32_t nm_agent_part_count(const NmAgent* a);
@@ -12,11 +12,34 @@ index e67c2504f65179cb04a8870aa4a75a6b571d81e9..0efe4cb21c31b3caece223a0bef1b2c8
  NM_API int32_t nm_agent_get_part_velocity(const NmAgent* a, int32_t i, float* vel, float* angvel);
  /* Part `i`'s state (world position and rotation of its capsule frame, velocity, spin). FOLLOW: from the host's ragdoll, every part every step. LEAD (any mode): moves the part there at once, e.g. every part onto nm_build_part_frame right after nm_agent_create, before nm_rig_create. */
  NM_API int32_t nm_agent_set_part_state(NmAgent* a, int32_t i, const float* pos, const float* rot, const float* vel, const float* angvel);
+@@ -306,6 +309,14 @@ NM_API int32_t nm_agent_feedback_get(const NmAgent* a, int32_t i, char* buf, int
+ NM_API int32_t nm_agent_task_shot(NmAgent* a, const NmWorld* w, const char* set, int32_t part, const float* at, const float* dir, float health);
+ /* nm_agent_task_shot with the bullet's speed `force` (the weapon's weaponinfo force, +144; over 0) in place of 400. */
+ NM_API int32_t nm_agent_task_shot_force(NmAgent* a, const NmWorld* w, const char* set, int32_t part, const float* at, const float* dir, float health, float force);
++/* Optional host-fitted hand centres (left/right in world host units). Null for either selects its physical hand surface. */
++NM_API int32_t nm_agent_set_wound_palms(NmAgent* a, const float* left_world, const float* right_world);
++/* Reach for this moving body surface after a living LEAD shot. at and outward normal are in world space; seconds=0 releases it and permits null w/at/normal. */
++NM_API int32_t nm_agent_hold_wound(NmAgent* a, const NmWorld* w, int32_t part, const float* at, const float* normal, float seconds);
++/* Refresh an active hold from a skinned moving surface, without restarting the reaction. at is required in host world units; a null normal preserves its current body-local direction. */
++NM_API int32_t nm_agent_set_wound_target(NmAgent* a, const float* at, const float* normal);
++/* Read-only: 1 active, 0 inactive. Each output is optional. at and the fitted hand contact point are in world host units. */
++NM_API int32_t nm_agent_wound_state(const NmAgent* a, int32_t* part, int32_t* hand, float* at, float* palm);
+ /* The weapons table from text: "name=set:push:damage[:pellets:between:clip:accuracy:range]" rows, comma separated (`set` the reaction's taskparams set: PISTOL_WEAPON, SMG_WEAPON, POWERFUL_WEAPON, * the defaults; push N s; damage health; pellets 1 or a shotgun's; ms between shots; clip rounds; accuracy; range m). Replaces the table (null: the defaults, pistol / smg / rifle / shotgun). Returns how many weapons. */
+ NM_API int32_t nm_weapons_parse(const char* text_);
+ /* The game's weapons (weaponinfo.xml, common.rpf's data/) into the table, by their game names lower case (pistol, deagle, mp5, ak47, sniperrifle, shotgun, baseballbat, ...): each its reaction's set (as the game picks it for an agile ped), force as the push, damage, a shotgun's 16 pellets, ms between shots, clip, accuracy and range. Rows of the same name are replaced. Returns how many it read. */
 diff --git a/crates/delirium-sdk/src/lib.rs b/crates/delirium-sdk/src/lib.rs
-index 499d0cd739b7241269dba53c13bf1810dcff0dfa..318c3cce0725114f15cfe56edaa97f002ee2f2a9 100644
+index 499d0cd739b7241269dba53c13bf1810dcff0dfa..00f2550b04874511c56c4cfa15993e1b350a23d9 100644
 --- a/crates/delirium-sdk/src/lib.rs
 +++ b/crates/delirium-sdk/src/lib.rs
-@@ -199,10 +199,10 @@ pub unsafe extern "C" fn nm_part_name(i: i32, buf: *mut c_char, len: i32) -> i32
+@@ -2,6 +2,7 @@
+ 
+ pub mod character;
+ pub mod rig;
++mod wound;
+ 
+ use delirium_data::taskparams::TaskParams;
+ use delirium::collision::Collision;
+@@ -199,10 +200,10 @@ pub unsafe extern "C" fn nm_part_name(i: i32, buf: *mut c_char, len: i32) -> i32
      }
  }
  
@@ -29,7 +52,7 @@ index 499d0cd739b7241269dba53c13bf1810dcff0dfa..318c3cce0725114f15cfe56edaa97f00
  
  #[derive(Clone, Copy, Debug)]
  struct Units(f32);
-@@ -224,7 +224,7 @@ impl Units {
+@@ -224,7 +225,7 @@ impl Units {
  
  #[unsafe(no_mangle)]
  pub extern "C" fn nm_world_create() -> *mut NmWorld {
@@ -38,7 +61,7 @@ index 499d0cd739b7241269dba53c13bf1810dcff0dfa..318c3cce0725114f15cfe56edaa97f00
      WORLDS.lock().unwrap_or_else(|e| e.into_inner()).push(w as usize);
      w
  }
-@@ -263,6 +263,7 @@ pub unsafe extern "C" fn nm_world_set_mesh(w: *mut NmWorld, id: i32, positions:
+@@ -263,6 +264,7 @@ pub unsafe extern "C" fn nm_world_set_mesh(w: *mut NmWorld, id: i32, positions:
      }
      if let Some(w) = unsafe { w.as_mut() } && count == 0 {
          w.0.remove_chunk(id as u64);
@@ -46,7 +69,7 @@ index 499d0cd739b7241269dba53c13bf1810dcff0dfa..318c3cce0725114f15cfe56edaa97f00
          return 0;
      }
      unsafe { put_mesh(w, Some(id as u64), positions, vertices, triangles, count, materials) }
-@@ -290,6 +291,7 @@ unsafe fn put_mesh(w: *mut NmWorld, key: Option<u64>, positions: *const f32, ver
+@@ -290,6 +292,7 @@ unsafe fn put_mesh(w: *mut NmWorld, key: Option<u64>, positions: *const f32, ver
          }
          None => w.0.add(&p, &t, &m),
      }
@@ -54,7 +77,7 @@ index 499d0cd739b7241269dba53c13bf1810dcff0dfa..318c3cce0725114f15cfe56edaa97f00
      0
  }
  
-@@ -778,7 +780,7 @@ fn tuned(a: &mut NmAgent, tune: &[(&'static str, f32)]) {
+@@ -778,7 +781,7 @@ fn tuned(a: &mut NmAgent, tune: &[(&'static str, f32)]) {
      if tune.is_empty() {
          return;
      }
@@ -63,15 +86,17 @@ index 499d0cd739b7241269dba53c13bf1810dcff0dfa..318c3cce0725114f15cfe56edaa97f00
      for (m, ps) in tune_msgs(tune) {
          send(a, &w, m, &ps);
      }
-@@ -938,6 +940,7 @@ pub struct NmAgent {
+@@ -938,6 +941,9 @@ pub struct NmAgent {
  
  #[derive(Default)]
  struct More {
 +    terrain_revision: u64,
++    wound: Option<wound::Hold>,
++    palms: [Option<Vec3>; 2],
      alone: bool,
      warped: bool,
      partial: Option<delirium::partial::Partial>,
-@@ -1062,7 +1065,7 @@ pub unsafe extern "C" fn nm_agent_step(a: *mut NmAgent, w: *const NmWorld, dt: f
+@@ -1062,7 +1068,7 @@ pub unsafe extern "C" fn nm_agent_step(a: *mut NmAgent, w: *const NmWorld, dt: f
      agent_step(a, w, dt, None)
  }
  
@@ -80,7 +105,7 @@ index 499d0cd739b7241269dba53c13bf1810dcff0dfa..318c3cce0725114f15cfe56edaa97f00
  
  #[unsafe(no_mangle)]
  pub unsafe extern "C" fn nm_world_step_agents(w: *const NmWorld, agents: *const *mut NmAgent, count: i32, dt: f32, threads: i32) -> i32 {
-@@ -1168,6 +1171,7 @@ fn step_agent(a: &mut NmAgent, w: &NmWorld, dt: f32, before: Option<&Stepped>) -
+@@ -1168,6 +1174,7 @@ fn step_agent(a: &mut NmAgent, w: &NmWorld, dt: f32, before: Option<&Stepped>) -
          (t.translation - d, t.translation + d, p.radius, a.agent.doll.motion(k).0, true)
      }).collect();
      let burning = a.fire.as_ref().is_some_and(|f| f.1);
@@ -88,7 +113,7 @@ index 499d0cd739b7241269dba53c13bf1810dcff0dfa..318c3cce0725114f15cfe56edaa97f00
      let mut b = w.3.lock().unwrap_or_else(|e| e.into_inner());
      let now = b.0;
      if a.more.alone || a.more.warped {
-@@ -1175,8 +1179,8 @@ fn step_agent(a: &mut NmAgent, w: &NmWorld, dt: f32, before: Option<&Stepped>) -
+@@ -1175,8 +1182,8 @@ fn step_agent(a: &mut NmAgent, w: &NmWorld, dt: f32, before: Option<&Stepped>) -
          return r;
      }
      match b.1.iter_mut().find(|e| e.0 == me) {
@@ -99,7 +124,7 @@ index 499d0cd739b7241269dba53c13bf1810dcff0dfa..318c3cce0725114f15cfe56edaa97f00
      }
      r
  }
-@@ -1431,6 +1435,14 @@ fn look_hit(a: &mut NmAgent, w: &NmWorld, at: Vec3) {
+@@ -1431,6 +1438,14 @@ fn look_hit(a: &mut NmAgent, w: &NmWorld, at: Vec3) {
  }
  
  fn step_in(a: &mut NmAgent, w: &NmWorld, dt: f32, others: &[delirium::ragdoll::Capsule]) -> i32 {
@@ -114,7 +139,23 @@ index 499d0cd739b7241269dba53c13bf1810dcff0dfa..318c3cce0725114f15cfe56edaa97f00
      if resting(a, w) {
          a.clock += dt as f64 * 1000.0;
          return 0;
-@@ -1639,6 +1651,24 @@ pub unsafe extern "C" fn nm_agent_get_part_transforms(a: *const NmAgent, out: *m
+@@ -1504,6 +1519,7 @@ fn step_in(a: &mut NmAgent, w: &NmWorld, dt: f32, others: &[delirium::ragdoll::C
+         }
+     }
+     more_step(a, w, dt);
++    wound::step(a, w, dt);
+     a.clock += dt as f64 * 1000.0;
+     for (k, local, anchor, len, now) in a.more.leash.iter_mut() {
+         let Some(f) = a.agent.doll.frames().nth(*k) else { continue };
+@@ -1591,6 +1607,7 @@ pub unsafe extern "C" fn nm_agent_set_mode(a: *mut NmAgent, mode: i32) -> i32 {
+     if mode != NM_MODE_LEAD && mode != NM_MODE_FOLLOW {
+         return fail(NM_E_ARG, "mode is NM_MODE_LEAD or NM_MODE_FOLLOW");
+     }
++    if a.mode != mode { wound::clear(a); }
+     a.mode = mode;
+     a.agent.doll.kicks = (mode == NM_MODE_FOLLOW).then(Vec::new);
+     0
+@@ -1639,6 +1656,24 @@ pub unsafe extern "C" fn nm_agent_get_part_transforms(a: *const NmAgent, out: *m
      n
  }
  
@@ -139,7 +180,7 @@ index 499d0cd739b7241269dba53c13bf1810dcff0dfa..318c3cce0725114f15cfe56edaa97f00
  #[unsafe(no_mangle)]
  pub unsafe extern "C" fn nm_agent_get_part_velocity(a: *const NmAgent, i: i32, vel: *mut f32, angvel: *mut f32) -> i32 {
      let a = agent_ref!(a);
-@@ -2372,14 +2402,24 @@ pub unsafe extern "C" fn nm_agent_get_lying(a: *const NmAgent, head: *mut f32, f
+@@ -2372,14 +2407,24 @@ pub unsafe extern "C" fn nm_agent_get_lying(a: *const NmAgent, head: *mut f32, f
      a.still * a.u.time()
  }
  
@@ -166,7 +207,34 @@ index 499d0cd739b7241269dba53c13bf1810dcff0dfa..318c3cce0725114f15cfe56edaa97f00
              .any(|e| e.2.iter().any(|c| c.0.distance(pelvis).min(c.1.distance(pelvis)) < 1.5 + c.2)))
  }
  
-@@ -3327,7 +3367,7 @@ pub unsafe extern "C" fn nm_agent_task_brace_control(a: *mut NmAgent, w: *const
+@@ -2424,7 +2469,9 @@ pub unsafe extern "C" fn nm_agent_is_dead(a: *const NmAgent) -> i32 {
+ 
+ #[unsafe(no_mangle)]
+ pub unsafe extern "C" fn nm_agent_set_dead(a: *mut NmAgent, dead: i32) -> i32 {
+-    agent!(a).dead = dead != 0;
++    let a = agent!(a);
++    if dead != 0 { wound::clear(a); }
++    a.dead = dead != 0;
+     0
+ }
+ 
+@@ -2576,6 +2623,7 @@ pub unsafe extern "C" fn nm_agent_task_shot_force(a: *mut NmAgent, w: *const NmW
+     }
+     let set = unsafe { text(set) }.unwrap_or("*");
+     let health = if part == 12 && HEADSHOT_KILLS.load(std::sync::atomic::Ordering::Relaxed) { 0.0 } else { health };
++    wound::clear(a);
+     a.dead |= health < 50.0;
+     let hit = nm::Hit { health, ..nm::Hit::ragdoll(&a.agent) };
+     let dir = unsafe { v3(dir) }.normalize_or_zero();
+@@ -2823,6 +2871,7 @@ pub unsafe extern "C" fn nm_agent_check(a: *const NmAgent, buf: *mut c_char, len
+ #[unsafe(no_mangle)]
+ pub unsafe extern "C" fn nm_agent_task_stop(a: *mut NmAgent) -> i32 {
+     let a = agent!(a);
++    wound::clear(a);
+     (a.shot, a.blast, a.fire) = (None, None, None);
+     let m = &mut a.more;
+     (m.sit, m.pose, m.roll, m.script, m.jroll) = (None, None, None, None, None);
+@@ -3327,7 +3376,7 @@ pub unsafe extern "C" fn nm_agent_task_brace_control(a: *mut NmAgent, w: *const
  #[unsafe(no_mangle)]
  pub unsafe extern "C" fn nm_agent_car_hit(a: *mut NmAgent, w: *const NmWorld, health: f32, agility: i32, player_driver: i32, damage: *mut f32, hit_box: *mut i32) -> i32 {
      use delirium::bump::{self, Kind, Task, Thing};
@@ -175,16 +243,17 @@ index 499d0cd739b7241269dba53c13bf1810dcff0dfa..318c3cce0725114f15cfe56edaa97f00
      let Some(w) = (unsafe { w.as_ref() }) else { return fail(NM_E_ARG, "null world") };
      let Some((k, sum, at, _)) = a.car.0.filter(|h| h.3 >= 8.0 / 60.0 - 1e-4) else { return 0 };
      a.car = (None, 0.0);
-@@ -3346,6 +3386,8 @@ pub unsafe extern "C" fn nm_agent_car_hit(a: *mut NmAgent, w: *const NmWorld, he
+@@ -3346,6 +3395,9 @@ pub unsafe extern "C" fn nm_agent_car_hit(a: *mut NmAgent, w: *const NmWorld, he
                            gun: false, place: d.frames().next().map_or(at, |f| f.translation), vel: Vec3::ZERO, standing_on: None };
      let mut rand = RAND.lock().unwrap_or_else(|e| e.into_inner());
      let Some((amount, _)) = bump::damage(&ped, &imp, &mut rand).filter(|d| d.0 >= 1.0) else { return 0 };
++    wound::clear(a);
 +    a.still = 0.0;
 +    a.nearly = 0.0;
      let place = w.1.get(k as usize).map_or(at, |o| o.centre);
      let around = bump::Around { touching: vec![other], player: player_driver.then_some(bump::Player { thing: other, place, in_car: true }),
                                  blend: None, sit: None, die: None, accepts: true };
-@@ -3551,9 +3593,13 @@ const WET_OUT: f32 = 0.9;
+@@ -3551,9 +3603,13 @@ const WET_OUT: f32 = 0.9;
  
  #[unsafe(no_mangle)]
  pub unsafe extern "C" fn nm_agent_set_water(a: *mut NmAgent, w: *const NmWorld, level: f32) -> i32 {
@@ -200,6 +269,211 @@ index 499d0cd739b7241269dba53c13bf1810dcff0dfa..318c3cce0725114f15cfe56edaa97f00
      if a.water.0.is_none() && std::mem::take(&mut a.water.1) {
          send(a, w, "buoyancy", &[("start", Value::Bool(false))]);
      }
+diff --git a/crates/delirium-sdk/src/wound.rs b/crates/delirium-sdk/src/wound.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..d58f9e4311bfbc823a050b72b74e16b5e31b7e4f
+--- /dev/null
++++ b/crates/delirium-sdk/src/wound.rs
+@@ -0,0 +1,199 @@
++use super::*;
++use delirium::ragdoll::{BodyPull, HandReach};
++
++#[derive(Clone, Copy)]
++pub(super) struct Hold {
++    part: usize,
++    hand: usize,
++    at: Vec3,
++    normal: Vec3,
++    reach: f32,
++    age: f32,
++    duration: f32,
++    lowered: bool,
++    rear: bool,
++    arm_assist: bool,
++}
++
++fn local(frame: Transform, world: Vec3) -> Vec3 { frame.rotation.inverse() * (world - frame.translation) }
++fn point(frame: Transform, relative: Vec3) -> Vec3 { frame.translation + frame.rotation * relative }
++
++pub(super) fn clear(a: &mut NmAgent) {
++    a.more.wound = None;
++    a.agent.doll.reach_pulls = [None; 2];
++}
++
++struct Points { at: Vec3, normal: Vec3, palm: Vec3, skin: f32 }
++
++impl Hold {
++    fn points(self, a: &NmAgent, f: &[Transform]) -> Points {
++        let at = point(f[self.part], self.at);
++        let normal = f[self.part].rotation * self.normal;
++        if let Some(off) = a.more.palms[(self.hand == 20) as usize] {
++            return Points { at, normal, palm: point(f[self.hand], off), skin: 0.008 };
++        }
++        let c = a.agent.doll.capsules().nth(self.hand).unwrap();
++        let p = &a.build.parts[self.hand];
++        let axis = c.rotation * Vec3::Y;
++        let line = c.translation + axis * (at - c.translation).dot(axis).clamp(-p.half, p.half);
++        let toward_hand = (line - at).try_normalize().unwrap_or(normal);
++        Points { at, normal, palm: line - toward_hand * p.radius, skin: 0.003 }
++    }
++}
++
++pub(super) fn step(a: &mut NmAgent, w: &NmWorld, dt: f32) {
++    let Some(mut h) = a.more.wound else { return };
++    h.age += dt;
++    if h.age >= h.duration || a.dead || a.mode != NM_MODE_LEAD || a.agent.doll.gone & ((1 << h.part) | (1 << h.hand)) != 0 {
++        clear(a);
++        return;
++    }
++    let leg = (1..=6).contains(&h.part);
++    if leg && h.age >= 0.25 && !h.lowered {
++        // The original shot gets its onset. Its later balance messages would
++        // stand the injured leg up again, so yield to the genuine fall response.
++        a.shot = None;
++        send(a, w, "stopAllBehaviours", &[]);
++        with_tp(|tp| nm::task_catch_fall(&mut a.agent, tp, "*"));
++        h.lowered = true;
++    }
++    let f: Vec<_> = a.agent.doll.frames().collect();
++    let p = h.points(a, &f);
++    let arm = h.hand - 2;
++    let onset = ((h.age - 0.08) / 0.28).clamp(0.0, 1.0);
++    let target = p.at + p.normal * p.skin;
++    let mass = a.agent.doll.mass();
++    let elbow_in_chest = if h.rear {
++        let shoulder = point(f[arm], a.build.parts[arm].anchor);
++        let shoulders = [14, 18].map(|k| point(f[k], a.build.parts[k].anchor));
++        let across = (shoulders[1] - shoulders[0]).normalize_or_zero();
++        let up = (f[10].translation - f[0].translation).normalize_or_zero();
++        let front = up.cross(across).normalize_or_zero();
++        let outside = if h.hand==16 { -across } else { across };
++        let lengths = &a.build.parts;
++        let upper = lengths[h.hand-1].anchor_parent.distance(lengths[arm].anchor);
++        let lower = lengths[h.hand].anchor_parent.distance(lengths[h.hand-1].anchor);
++        let hand = &lengths[h.hand];
++        let pad = point(f[h.hand],hand.anchor).distance(p.palm).min((lower+upper)*0.19);
++        let fore = lower+pad;
++        let reach = (target-shoulder).normalize_or_zero();
++        let distance = target.distance(shoulder).clamp((upper-fore).abs().max(0.01),upper+fore);
++        let along = ((upper*upper - fore*fore + distance*distance) / (2.0*distance)).clamp(-upper,upper);
++        let pole = outside * 0.45 - front * 1.3 + up * 0.72;
++        let bend = (pole - reach * pole.dot(reach)).normalize_or_zero();
++        let elbow = shoulder + reach*along + bend*(upper*upper-along*along).max(0.0).sqrt();
++        Some(local(f[10], elbow))
++    } else { None };
++    a.agent.doll.reach_pulls[0] = Some(BodyPull {
++        parts: [h.hand, h.part], local: [local(f[h.hand], p.palm), local(f[h.part], target)],
++        slack: 0.0, speed: 2.4, force: mass * 15.0 * onset,
++        hand_drive: Some(HandReach { normal: h.normal, strength: 15.0 * onset, elbow_in_chest }),
++    });
++    let arm_hit = (13..=20).contains(&h.part);
++    if arm_hit && h.age >= 0.85 && p.palm.distance(p.at)>0.16 { h.arm_assist = true; }
++    if h.arm_assist {
++        let shoulders = [14, 18].map(|k| point(f[k], a.build.parts[k].anchor));
++        let right = shoulders[1] - shoulders[0];
++        let up = (f[10].translation - f[0].translation).normalize_or_zero();
++        let front = up.cross(right).normalize_or_zero();
++        let shelf = f[10].translation + front * (right.length() * 0.53) - up * (right.length() * 0.15);
++        a.agent.doll.reach_pulls[1] = Some(BodyPull {
++            parts: [10, h.part], local: [local(f[10], shelf), h.at],
++            slack: right.length() * 0.27, speed: 1.1, force: mass * 7.0 * onset, hand_drive: None,
++        });
++    } else if (leg && h.lowered) || arm_hit {
++        // Shortening the shoulder-to-wound distance folds the real hip/knee and
++        // trunk until the reach fits this character. Its free hand can brace.
++        a.agent.doll.reach_pulls[1] = Some(BodyPull {
++            parts: [arm, h.part], local: [a.build.parts[arm].anchor, h.at],
++            slack: h.reach * 0.70, speed: 1.0, force: mass * 7.0 * onset, hand_drive: None,
++        });
++    }
++    a.more.wound = Some(h);
++}
++
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn nm_agent_set_wound_target(a: *mut NmAgent, at: *const f32, normal: *const f32) -> i32 {
++    let Some(a) = (unsafe { a.as_mut() }) else { return fail(NM_E_ARG, "null agent") };
++    let Some(h) = a.more.wound.as_mut() else { return fail(NM_E_STATE, "no active wound") };
++    if at.is_null() { return fail(NM_E_ARG, "missing wound point"); }
++    let f = a.agent.doll.frames().nth(h.part).unwrap();
++    let at = local(f, unsafe { v3(at) } / a.u.len());
++    if !at.is_finite() { return fail(NM_E_ARG, "non-finite wound position"); }
++    let n = if normal.is_null() { h.normal } else {
++        let Some(n) = (unsafe { v3(normal) }).try_normalize() else { return fail(NM_E_ARG, "invalid wound normal"); };
++        if !n.is_finite() { return fail(NM_E_ARG, "non-finite wound normal"); }
++        f.rotation.inverse() * n
++    };
++    h.at = at;
++    h.normal = n;
++    0
++}
++
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn nm_agent_set_wound_palms(a: *mut NmAgent, left: *const f32, right: *const f32) -> i32 {
++    let Some(a) = (unsafe { a.as_mut() }) else { return fail(NM_E_ARG, "null agent") };
++    if a.build.parts.len() != 21 { return fail(NM_E_ARG, "wound palms need a humanoid build"); }
++    let f: Vec<_> = a.agent.doll.frames().collect();
++    let mut palms = [None;2];
++    for (i, ptr) in [left, right].into_iter().enumerate() {
++        if ptr.is_null() { continue; }
++        let off = local(f[[16,20][i]], unsafe { v3(ptr) } / a.u.len());
++        if !off.is_finite() { return fail(NM_E_ARG, "non-finite fitted palm"); }
++        palms[i] = Some(off);
++    }
++    a.more.palms = palms;
++    0
++}
++
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn nm_agent_hold_wound(a: *mut NmAgent, w: *const NmWorld, part: i32, at: *const f32, normal: *const f32, seconds: f32) -> i32 {
++    let Some(a) = (unsafe { a.as_mut() }) else { return fail(NM_E_ARG, "null agent") };
++    if seconds == 0.0 { clear(a); return 0; }
++    if !seconds.is_finite() || seconds < 0.0 || w.is_null() || at.is_null() || normal.is_null() ||
++        !(0..21).contains(&part) || a.build.parts.len() != 21 { return fail(NM_E_ARG, "invalid wound anchor"); }
++    if a.dead || a.mode != NM_MODE_LEAD { return fail(NM_E_STATE, "wound hold needs a living LEAD character"); }
++    let k = part as usize;
++    let f: Vec<_> = a.agent.doll.frames().collect();
++    let at = unsafe { v3(at) } / a.u.len();
++    let Some(n) = (unsafe { v3(normal) }).try_normalize() else { return fail(NM_E_ARG, "invalid wound normal") };
++    if !at.is_finite() || !n.is_finite() { return fail(NM_E_ARG, "non-finite wound"); }
++    let shoulder = |i: usize| point(f[i], a.build.parts[i].anchor);
++    let p = &a.build.parts;
++    let length = |hand: usize| p[hand-1].anchor_parent.distance(p[hand-2].anchor)
++        + p[hand].anchor_parent.distance(p[hand-1].anchor)
++        + p[hand].anchor.distance(a.more.palms[(hand == 20) as usize].unwrap_or(Vec3::ZERO));
++    let across = shoulder(18) - shoulder(14);
++    let front = (f[10].translation - f[0].translation).cross(across).normalize_or_zero();
++    let rear = (7..=10).contains(&k) && n.dot(front) < -0.28;
++    let hand = match k {
++        1..=3 | 17..=20 => 16,
++        4..=6 | 13..=16 => 20,
++        _ if shoulder(14).distance_squared(at) <= shoulder(18).distance_squared(at) => 16,
++        _ => 20,
++    };
++    if a.agent.doll.gone & ((1 << k) | (1 << hand)) != 0 { return fail(NM_E_STATE, "wound needs attached limbs"); }
++    let reach = length(hand);
++    clear(a);
++    a.more.wound = Some(Hold { part: k, hand, at: local(f[k], at), normal: f[k].rotation.inverse() * n,
++        reach, age: 0.0, duration: seconds, lowered: false, rear, arm_assist: false });
++    a.agent.doll.wake();
++    0
++}
++
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn nm_agent_wound_state(a: *const NmAgent, part: *mut i32, hand: *mut i32, at: *mut f32, palm: *mut f32) -> i32 {
++    let Some(a) = (unsafe { a.as_ref() }) else { return fail(NM_E_ARG, "null agent") };
++    let Some(h) = a.more.wound else { return 0 };
++    unsafe {
++        if !part.is_null() { *part = h.part as i32; }
++        if !hand.is_null() { *hand = h.hand as i32; }
++        if !at.is_null() || !palm.is_null() {
++            let f: Vec<_> = a.agent.doll.frames().collect();
++            let p = h.points(a, &f);
++            put3(at, p.at * a.u.len());
++            put3(palm, p.palm * a.u.len());
++        }
++    }
++    1
++}
 diff --git a/crates/delirium/src/collision.rs b/crates/delirium/src/collision.rs
 index 6f8f3849b0e0c4c6177cbeccf0039f58d6814870..9a5ff1002c798953fb5b16d5d948045c54e32f3e 100644
 --- a/crates/delirium/src/collision.rs
@@ -242,11 +516,202 @@ index 6f8f3849b0e0c4c6177cbeccf0039f58d6814870..9a5ff1002c798953fb5b16d5d948045c
      pub fn poly_flags(&self, (slot, id): (u32, u32)) -> u8 {
          self.chunks.get(slot as usize).and_then(|c| c.as_ref()).and_then(|c| c.flags.get(id as usize).copied()).unwrap_or(0)
      }
+diff --git a/crates/delirium/src/nm.rs b/crates/delirium/src/nm.rs
+index 520ee413fa4c1b0f57367c3c36c1e33397fc796d..c32282ba0af3cff9bfe67d44fa2f3c922382dbcc 100644
+--- a/crates/delirium/src/nm.rs
++++ b/crates/delirium/src/nm.rs
+@@ -1822,6 +1822,50 @@ impl Agent {
+                 self.nm_head.tick(c.ch, &body);
+             }
+             self.nm_pa.tick(&mut c);
++            if let Some(p) = self.doll.reach_pulls[0] && let Some(drive) = p.hand_drive && drive.strength > 0.0 {
++                let strength = drive.strength;
++                let [hand, target] = p.parts;
++                let left = hand == 16;
++                let arm = crate::nmshot::limb(if left { 0 } else { 1 });
++                let side = if left { 1.0 } else { -1.0 };
++                let at = frames[target].translation + frames[target].rotation * p.local[1];
++                let palm = frames[hand].translation + frames[hand].rotation * p.local[0];
++                let normal = frames[target].rotation * drive.normal;
++                let right = (c.b.joint_pos(crate::nmshot::limb(1).e[1]) - c.b.joint_pos(crate::nmshot::limb(0).e[1])).normalize_or_zero();
++                let up = (frames[10].translation - frames[0].translation).normalize_or_zero();
++                let front = up.cross(right).normalize_or_zero();
++                let arm_hit = (13..=20).contains(&target) && self.doll.reach_pulls[1].is_some_and(|s| s.parts[0]==10);
++                let end = c.b.part(hand).m.d + at - palm +
++                    if arm_hit { front * ((at.distance(palm) - 0.09).max(0.0) * 0.55).min(0.21) } else { Vec3::ZERO };
++                for j in [arm.e[1], arm.e[2], arm.e[3]] {
++                    c.ch.eff[j].set_stiffness(strength, 1.0, None);
++                    c.ch.eff[j].oppose_gravity = 1.0;
++                }
++                crate::nmdbm::limb_ik(c.b, c.ch, arm.e[1], arm.e[2], arm.p[0], hand, end, side * 0.7, 0.0, side, 1.0, Vec3::ZERO, None);
++                crate::nmshot::Shot::wrist(&mut c, arm, at, normal, side);
++                if let Some(local_elbow) = drive.elbow_in_chest {
++                    let elbow = frames[10].translation + frames[10].rotation * local_elbow;
++                    crate::nmshot::fit_posterior(&mut c,arm,at,p.local[0],elbow,strength);
++                }
++                if arm_hit {
++                    // Flex the struck arm in front of the chest so the opposite
++                    // hand can support it without crossing through the ribs.
++                    let other = crate::nmshot::limb(if left { 1 } else { 0 });
++                    let wrist_goal = frames[10].translation + front * 0.23 - up * 0.11;
++                    for j in [other.e[1], other.e[2]] {
++                        c.ch.eff[j].set_stiffness(strength, 1.0, None);
++                        c.ch.eff[j].oppose_gravity = 1.0;
++                    }
++                    crate::nmdbm::limb_ik(c.b, c.ch, other.e[1], other.e[2], other.p[0], other.p[3], wrist_goal,
++                        -side * 0.7, 0.0, -side, 1.0, Vec3::ZERO, None);
++                }
++                if (target == 3 || target == 6) && self.doll.reach_pulls[1].is_some() {
++                    let leg = crate::nmshot::limb(if target <= 3 { 2 } else { 3 });
++                    let knee = &mut c.ch.eff[leg.e[2]];
++                    knee.set_stiffness(strength * 0.8, 1.0, None);
++                    knee.desired[0] = -2.15;
++                }
++            }
+             for o in [brace_out, out] {
+                 for &(k, v, f) in &o.seq {
+                     if f { shot_out.force(k, v) } else { shot_out.torque(k, v) }
+diff --git a/crates/delirium/src/nmshot.rs b/crates/delirium/src/nmshot.rs
+index 1a1c92d7d129f5dfa29f5395bfc38057a3db1401..0c3a1245102616a4d39f9887a275e6059e8ffa37 100644
+--- a/crates/delirium/src/nmshot.rs
++++ b/crates/delirium/src/nmshot.rs
+@@ -33,6 +33,9 @@ pub(crate) fn limb(i: usize) -> Limb {
+     }
+ }
+ 
++mod wound_arm;
++pub(crate) use wound_arm::fit_posterior;
++
+ #[derive(Clone, Copy, Debug)]
+ pub struct Params {
+     pub normal: Vec3,
+diff --git a/crates/delirium/src/nmshot/wound_arm.rs b/crates/delirium/src/nmshot/wound_arm.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..99342059e82993e313e6f6caae6798e6e28e6cce
+--- /dev/null
++++ b/crates/delirium/src/nmshot/wound_arm.rs
+@@ -0,0 +1,94 @@
++use super::*;
++use crate::nmrs::{effector_angles, rotation};
++
++/// Target the nearest feasible posture of the clavicle, shoulder, elbow and wrist.
++/// The intact shoulder swing cone, twist limits and elbow hinge can put a rear
++/// wound outside the hand's reach. All output is applied through the real muscles.
++pub(crate) fn fit_posterior(
++    c: &mut Ctx, arm: Limb, target: Vec3, palm: Vec3, elbow: Vec3, strength: f32,
++) {
++    let joints = arm.e.map(|index| &c.ch.joints[index]);
++    let chain = arm.p.map(|index| &c.b.build.parts[index]);
++    let base = c.b.frames[joints[0].parent];
++    let current = std::array::from_fn::<_, 4, _>(|i| {
++        let j = joints[i];
++        let relative = (c.b.frames[j.parent].rotation * j.rage_parent).inverse()
++            * (c.b.frames[j.child].rotation * j.rage_child);
++        if j.three {
++            let [twist, x, y] = crate::nmrs::angles(relative);
++            [x, y, twist]
++        } else {
++            let q = if relative.w < 0.0 { -relative } else { relative };
++            [2.0 * q.z.atan2(q.w), 0.0, 0.0]
++        }
++    });
++    let constrain = |angles: &mut [[f32; 3]; 4]| {
++        for (joint, a) in joints.iter().zip(angles) {
++            if joint.three {
++                let half = joint.limits.map(|(lo, hi)| ((hi - lo) * 0.5).max(0.0001));
++                let cone = ((a[0] / half[0]).powi(2) + (a[1] / half[1]).powi(2)).sqrt().max(1.0);
++                a[0] /= cone;
++                a[1] /= cone;
++                a[2] = a[2].clamp(-half[2], half[2]);
++            } else {
++                a[0] = a[0].clamp(joint.limits[0].0, joint.limits[0].1);
++            }
++        }
++    };
++    let cost = |angles: &[[f32; 3]; 4]| {
++        let mut position = base.translation;
++        let mut orientation = base.rotation;
++        let mut elbow_position = Vec3::ZERO;
++        for i in 0..4 {
++            let (joint, part, a) = (joints[i], chain[i], angles[i]);
++            let pivot = position + orientation * part.anchor_parent;
++            let relative = if joint.three {
++                rotation([a[2], a[0], a[1]])
++            } else {
++                Quat::from_rotation_z(a[0])
++            };
++            orientation = orientation * joint.rage_parent * relative * joint.rage_child.inverse();
++            position = pivot - orientation * part.anchor;
++            if i == 2 { elbow_position = pivot; }
++        }
++        let hand = position + orientation * palm;
++        hand.distance_squared(target) + 0.03 * elbow_position.distance_squared(elbow)
++    };
++    let bent = |twist| [[0.0; 3], [0.0, 0.0, twist], [1.8, 0.0, 0.0], [0.0; 3]];
++    let mut best = current;
++    constrain(&mut best);
++    let mut least = cost(&best);
++    for mut angles in [current, [[0.0; 3]; 4], bent(1.3), bent(-1.3)] {
++        constrain(&mut angles);
++        let mut score = cost(&angles);
++        for increment in [0.9, 0.6, 0.35, 0.18, 0.09, 0.045] {
++            for joint in [1, 2, 0, 3] {
++                let axes = if joint == 2 { 1 } else { 3 };
++                for axis in 0..axes {
++                    let previous = angles;
++                    for sign in [-1.0, 1.0] {
++                        let mut trial = previous;
++                        trial[joint][axis] += increment * sign;
++                        constrain(&mut trial);
++                        let trial_cost = cost(&trial);
++                        if trial_cost < score {
++                            score = trial_cost;
++                            angles = trial;
++                        }
++                    }
++                }
++            }
++        }
++        if score < least {
++            least = score;
++            best = angles;
++        }
++    }
++    for i in 0..4 {
++        let j = joints[i];
++        let effector = &mut c.ch.eff[arm.e[i]];
++        effector.desired = if j.three { effector_angles(best[i], &j.limits, j.flip) } else { best[i] };
++        effector.set_stiffness(strength, 1.0, None);
++        effector.oppose_gravity = 1.0;
++    }
++}
 diff --git a/crates/delirium/src/ragdoll.rs b/crates/delirium/src/ragdoll.rs
-index c700cf87a36f8ec93a83e21d4387652173445be1..c9dd7199278c8324aaad32554416f07749df328e 100644
+index c700cf87a36f8ec93a83e21d4387652173445be1..de748947d1a465dee59c066e72d602d415536936 100644
 --- a/crates/delirium/src/ragdoll.rs
 +++ b/crates/delirium/src/ragdoll.rs
-@@ -1412,7 +1412,7 @@ fn elastic(e: f64) -> DVec3 {
+@@ -804,6 +804,7 @@ enum RowKind {
+     Equal,
+     Friction { of: usize, mu: f64 },
+     Pull { most: f64 },
++    Muscle { most: f64 },
+ }
+ 
+ impl Row {
+@@ -1053,7 +1054,12 @@ fn row_step(rows: &mut [Row], r: usize, base: usize, nz: &[(usize, usize)], qd:
+             }
+         }
+     };
+-    let (lo, hi) = match rows[r].kind { RowKind::Push => (0.0, f64::MAX), RowKind::Pull { most } => (0.0, most), _ => (f64::MIN, f64::MAX) };
++    let (lo, hi) = match rows[r].kind {
++        RowKind::Push => (0.0, f64::MAX),
++        RowKind::Pull { most } => (0.0, most),
++        RowKind::Muscle { most } => (-most, most),
++        _ => (f64::MIN, f64::MAX),
++    };
+     let row = &mut rows[r];
+     let v: f64 = nz.iter().map(|&(i, g)| row.j[i] * qd[g]).sum();
+     let was = row.lambda;
+@@ -1412,7 +1418,7 @@ fn elastic(e: f64) -> DVec3 {
  fn BOX_MARGIN() -> f32 { delirium_data::kv!(51) }
  
  #[derive(Clone, Copy)]
@@ -255,7 +720,7 @@ index c700cf87a36f8ec93a83e21d4387652173445be1..c9dd7199278c8324aaad32554416f077
  
  #[derive(Clone, Copy, Debug, Default)]
  pub struct Touch {
-@@ -1538,7 +1538,7 @@ fn world_meet(world: &Collision, o: Vec3, shape: gjk::Shape, half: Vec3, tm: Mat
+@@ -1538,7 +1544,7 @@ fn world_meet(world: &Collision, o: Vec3, shape: gjk::Shape, half: Vec3, tm: Mat
                  let (back, world) = (t0 - o, q.a + t0);
                  let local = tm.transpose() * (q.a + back - at);
                  let ground = if rigid.is_some() { q.b + back - q.n * WORLD_MARGIN() + o } else { q.b + back + o };
@@ -264,7 +729,7 @@ index c700cf87a36f8ec93a83e21d4387652173445be1..c9dd7199278c8324aaad32554416f077
              };
              let frame = |m: Mat3, at: Vec3| crate::bvh::Frame { rows: [m.x_axis, m.y_axis, m.z_axis], t: at + o };
              let mut found: Vec<(Held, crate::collision::Poly, Option<(Vec3, gjk::Shape, Mat3, [Vec3; 4])>)> = world.tris_in_part(x.min(last) + o - reach, x.max(last) + o + reach,
-@@ -1596,7 +1596,7 @@ fn world_meet(world: &Collision, o: Vec3, shape: gjk::Shape, half: Vec3, tm: Mat
+@@ -1596,7 +1602,7 @@ fn world_meet(world: &Collision, o: Vec3, shape: gjk::Shape, half: Vec3, tm: Mat
                  if rigid.is_none() && careful && (leaving(h.local, dirs[0]) || !across_ok(h.ground, h.n)) {
                      return None;
                  }
@@ -273,7 +738,50 @@ index c700cf87a36f8ec93a83e21d4387652173445be1..c9dd7199278c8324aaad32554416f077
              }).collect();
              found
          };
-@@ -2823,6 +2823,26 @@ impl Ragdoll {
+@@ -2239,6 +2245,25 @@ fn GHOST() -> f32 { delirium_data::kv!(60) }
+ 
+ pub static CARRY_PUSHES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+ 
++/// A force-limited muscle between points fixed to two links in the same articulation.
++/// The solver applies equal and opposite impulses together with its joints and contacts.
++#[derive(Clone, Copy)]
++pub struct BodyPull {
++    pub parts: [usize; 2],
++    pub local: [Vec3; 2],
++    pub slack: f32,
++    pub speed: f32,
++    pub force: f32,
++    pub hand_drive: Option<HandReach>,
++}
++
++#[derive(Clone, Copy)]
++pub struct HandReach {
++    pub normal: Vec3,
++    pub strength: f32,
++    pub elbow_in_chest: Option<Vec3>,
++}
++
+ pub struct Ragdoll {
+     pub nm: usize,
+     pub links: Vec<Quat>,
+@@ -2280,6 +2305,7 @@ pub struct Ragdoll {
+     pins: Vec<Option<Transform>>,
+     cons: Vec<(Option<Vec3>, Option<Quat>)>,
+     tethers: Vec<Option<(Vec3, f32, f32)>>,
++    pub reach_pulls: [Option<BodyPull>; 2],
+     pub grips: Vec<(usize, Vec3, Vec3, f32, f32)>,
+     pub joins: Vec<(usize, Vec3, i32, Vec3, f32)>,
+     pub carried: Option<Obstacle>,
+@@ -2398,7 +2424,7 @@ impl Ragdoll {
+             at += 1;
+             order.extend((0..n).filter(|&c| build.parts[c].parent == Some(k)));
+         }
+-        Ragdoll { halves: build.parts.iter().map(bound_half).collect(), nm: build.nm, links: build.links.clone(), pins: vec![None; n], cons: vec![(None, None); n], tethers: vec![None; n], grips: vec![], gone: 0, joins: vec![], carried: None, carried_hits: vec![], carried_push: vec![], ob_push: vec![], carried_touch: vec![], locks: vec![], snapped: vec![], grip_rows: vec![], join_rows: vec![], touch: vec![0; n], contact_off: 0, rules: Rules::Gta4, limit_row: vec![], limit_broken: 0, fric: vec![], anchor_v: vec![], lim_floor: vec![], lim_warm: vec![], early: None, pass_after: false, skip_collide: false, push_shift: Vec3::ZERO, hit: vec![None; n], contact: crate::bump::ContactRecord::new(), ob_hits: vec![], ob_hit_left: vec![], wall: vec![], ped_world: Default::default(), held: vec![vec![]; n], stage_vel: vec![], stage_lt: vec![], root_moment: vec![], roll_push: None, stage_lim: vec![], stiff: vec![], bodies, order, mode: 1, still: [SLEEP_STOP() - 2, SLEEP_SLEEP() - 2],
++        Ragdoll { halves: build.parts.iter().map(bound_half).collect(), nm: build.nm, links: build.links.clone(), pins: vec![None; n], cons: vec![(None, None); n], tethers: vec![None; n], reach_pulls: [None; 2], grips: vec![], gone: 0, joins: vec![], carried: None, carried_hits: vec![], carried_push: vec![], ob_push: vec![], carried_touch: vec![], locks: vec![], snapped: vec![], grip_rows: vec![], join_rows: vec![], touch: vec![0; n], contact_off: 0, rules: Rules::Gta4, limit_row: vec![], limit_broken: 0, fric: vec![], anchor_v: vec![], lim_floor: vec![], lim_warm: vec![], early: None, pass_after: false, skip_collide: false, push_shift: Vec3::ZERO, hit: vec![None; n], contact: crate::bump::ContactRecord::new(), ob_hits: vec![], ob_hit_left: vec![], wall: vec![], ped_world: Default::default(), held: vec![vec![]; n], stage_vel: vec![], stage_lt: vec![], root_moment: vec![], roll_push: None, stage_lim: vec![], stiff: vec![], bodies, order, mode: 1, still: [SLEEP_STOP() - 2, SLEEP_SLEEP() - 2],
+                   sleep_tol: [SLEEP_V2(), SLEEP_W2(), SLEEP_MEAN2()], asleep: false, age: 0.0, fresh: false, wake_step: false, pending: vec![], kicks: None, pairs: vec![], pushed: vec![], seen: vec![], coll: vec![], last_a: vec![], seen_w: vec![], seen_r: vec![], held_pairs: vec![], held_keys: vec![], held_car: vec![], ghost_on: vec![], no_collision: None, no_collision_met: false, prep_twist: vec![], hinge_b: vec![], rigid: None, rage_vo: None, inertia: None, inst: None, out: vec![(Vec3::ZERO, Vec3::ZERO); n], joint_torque: vec![Vec3::ZERO; n], armature: vec![0.0; n], o, bound_c: crate::nmrs::cg(build.nm),
+                   rejuv: 0, mwc: (1, 0), held_inst: None, ped_inst: None, pool: 0 }
+     }
+@@ -2823,6 +2849,26 @@ impl Ragdoll {
          self.pending.clear();
      }
  
@@ -300,7 +808,53 @@ index c700cf87a36f8ec93a83e21d4387652173445be1..c9dd7199278c8324aaad32554416f077
      pub fn equalized_impulse(&mut self, k: usize, impulse: Vec3, at: Option<Vec3>, equalize: f32) {
          let Some(b) = self.bodies.get(k) else { return };
          let mean = self.mass() / self.bodies.len() as f32;
-@@ -3914,7 +3934,7 @@ impl Ragdoll {
+@@ -2851,7 +2897,7 @@ impl Ragdoll {
+         self.wake();
+     }
+ 
+-    fn wake(&mut self) {
++    pub fn wake(&mut self) {
+         (self.mode, self.asleep) = (1, false);
+     }
+ 
+@@ -3509,6 +3555,36 @@ impl Ragdoll {
+                 }
+             }
+         }
++        for p in self.reach_pulls.iter().flatten() {
++            let [a, b] = p.parts;
++            if pose[a].is_some() || pose[b].is_some() { continue; }
++            let aa = self.bodies[a].x + self.bodies[a].q * p.local[0];
++            let bb = self.bodies[b].x + self.bodies[b].q * p.local[1];
++            let delta = bb - aa;
++            if p.hand_drive.is_some() {
++                // Dampen tangential slip as the hand follows the moving surface.
++                // All three rows act between the same two physical points.
++                let wanted = (delta * 26.0).clamp_length_max(p.speed);
++                let most = (p.force * h / 3.0_f32.sqrt()) as f64;
++                for dir in [Vec3::X, Vec3::Y, Vec3::Z] {
++                    let axis = d(dir);
++                    let j: Vec<f64> = lrow(a, d(aa), axis, DVec3::ZERO).iter()
++                        .zip(lrow(b, d(bb), axis, DVec3::ZERO)).map(|(x,y)| x - y).collect();
++                    let target = wanted.dot(dir) as f64 - fv(&j);
++                    rows.push(Row::new(artic, j, target, RowKind::Muscle { most }));
++                }
++                continue;
++            }
++            let distance = delta.length();
++            if distance < 0.0002 { continue; }
++            let axis = d(delta / distance);
++            let j: Vec<f64> = lrow(a, d(aa), axis, DVec3::ZERO).iter()
++                .zip(lrow(b, d(bb), axis, DVec3::ZERO)).map(|(x,y)| x - y).collect();
++            let wanted = ((distance - p.slack).max(0.0) * 22.0).min(p.speed);
++            if distance < p.slack - 0.002 { continue; }
++            let target = wanted as f64 - fv(&j);
++            rows.push(Row::new(artic, j, target, RowKind::Pull { most: (p.force * h) as f64 }));
++        }
+         for (k, &(at, turn)) in self.cons.iter().enumerate().filter(|&(k, _)| pose[k].is_none()) {
+             let b = &self.bodies[k];
+             for e in [Vec3::X, Vec3::Y, Vec3::Z] {
+@@ -3914,7 +3990,7 @@ impl Ragdoll {
          };
          if let Some((at_a, at_c, n, gap)) = found {
              let into = |q: Mat3, v: Vec3| Vec3::new(v.vd(q.x_axis), v.vd(q.y_axis), v.vd(q.z_axis));
@@ -309,7 +863,7 @@ index c700cf87a36f8ec93a83e21d4387652173445be1..c9dd7199278c8324aaad32554416f077
              let swap = |h: &mut Vec<Held>| if flip { h.iter_mut().for_each(|r| std::mem::swap(&mut r.local, &mut r.ground)) };
              swap(held);
              let new = if flip { Held { local: new.ground, ground: new.local, ..new } } else { new };
-@@ -4218,7 +4238,11 @@ impl Ragdoll {
+@@ -4218,7 +4294,11 @@ impl Ragdoll {
                  self.tethers[k] = None;
              }
          }

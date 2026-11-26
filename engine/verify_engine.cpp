@@ -13,6 +13,7 @@
 void verify_landing_and_rest(sr2::engine::World& world, const sr2::pose::Rig& rig);
 void verify_living_fall(sr2::engine::World& world, const sr2::pose::Rig& rig);
 void verify_vehicle_contacts(sr2::engine::World& world, const sr2::pose::Rig& rig);
+void verify_wound_contacts(sr2::engine::World& world, const sr2::pose::Rig& rig);
 
 namespace {
 
@@ -74,19 +75,20 @@ void run(World& world, int frames, double dt) {
 void verify_pose_cadence(World& world, const Rig& rig, const SkeletonView& skeleton) {
     std::string error;
     check(world.start(81, skeleton, at(rig, 0.f, 3.f), {}, 0, Reaction::dead, error), error);
-    static unsigned batches, consumed;
-    batches = consumed = 0;
+    static unsigned batches, consumed, pose_samples;
+    batches = consumed = pose_samples = 0;
     const auto before_steps = +[](unsigned count) { ++batches; consumed += count; };
+    const auto before_tick = +[] { ++pose_samples; };
     unsigned ticks = 0;
-    check(world.advance(1.0/120, error, &ticks, before_steps), error);
-    check(ticks == 0 && batches == 0 && std::abs(world.interpolation_fraction() - .5f) < 1.e-6f,
+    check(world.advance(1.0/120, error, &ticks, before_steps, before_tick), error);
+    check(ticks == 0 && batches == 0 && pose_samples == 0 && std::abs(world.interpolation_fraction() - .5f) < 1.e-6f,
           "A partial 120 Hz host step consumed a player contact or lost its intermediate pose.");
-    check(world.advance(1.0/120, error, &ticks, before_steps), error);
-    check(ticks == 1 && batches == 1 && consumed == 1 && world.interpolation_fraction() < 1.e-6f,
+    check(world.advance(1.0/120, error, &ticks, before_steps, before_tick), error);
+    check(ticks == 1 && batches == 1 && consumed == 1 && pose_samples == 1 && world.interpolation_fraction() < 1.e-6f,
           "Two 120 Hz updates did not produce exactly one contact sample and physics step.");
-    check(world.advance(1.0/30, error, &ticks, before_steps), error);
-    check(ticks == 2 && batches == 2 && consumed == 3 && world.interpolation_fraction() < 1.e-6f,
-          "A 30 Hz batch resampled a single player movement or lost a physics step.");
+    check(world.advance(1.0/30, error, &ticks, before_steps, before_tick), error);
+    check(ticks == 2 && batches == 2 && consumed == 3 && pose_samples == 3 && world.interpolation_fraction() < 1.e-6f,
+          "A 30 Hz batch did not sample the pose per tick and the player movement once.");
     world.stop(81);
 
     const float start[4]{0,0,0,1}, end[4]{0,-std::sqrt(.75f),0,-.5f};
@@ -218,6 +220,7 @@ int wmain(int argc, wchar_t** argv) {
         verify_living_fall(*world, rig);
         verify_landing_and_rest(*world, rig);
         verify_vehicle_contacts(*world, rig);
+        verify_wound_contacts(*world, rig);
         check(nm_world_set_mesh(world->scene(), 0, floor, 4, triangles, 2, nullptr) == 0, "Could not restore the test floor.");
         for (ActorId i = 0; i < 12; ++i) {
             auto frame = at(rig, static_cast<float>(i % 4) * 1.8f - 2.7f, 1.8f);

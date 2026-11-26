@@ -22,7 +22,7 @@ target_compile_features(sr2_delirium_engine PUBLIC cxx_std_20)
 target_include_directories(sr2_delirium_engine PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(sr2_delirium_engine PUBLIC DeliriumSDK)
 
-add_executable(verify_delirium verify_engine.cpp verify_rest.cpp verify_fall.cpp verify_vehicle.cpp ../pose/rig.cpp)
+add_executable(verify_delirium verify_engine.cpp verify_rest.cpp verify_fall.cpp verify_vehicle.cpp verify_wound.cpp ../pose/rig.cpp)
 target_include_directories(verify_delirium PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../pose")
 target_link_libraries(verify_delirium PRIVATE sr2_delirium_engine)
 add_custom_command(TARGET verify_delirium POST_BUILD

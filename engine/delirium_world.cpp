@@ -233,7 +233,8 @@ float World::interpolation_fraction() const noexcept {
     return static_cast<float>(std::clamp(remainder_ / tick, 0.0, 1.0));
 }
 
-bool World::advance(double seconds, std::string& error, unsigned* completed_ticks, void (*before_steps)(unsigned)) {
+bool World::advance(double seconds, std::string& error, unsigned* completed_ticks,
+                    void (*before_steps)(unsigned), void (*before_tick)()) {
     error.clear();
     if (completed_ticks) *completed_ticks = 0;
     if (step_failed_) return fail(error, "The Delirium world failed during a previous tick.");
@@ -255,6 +256,7 @@ bool World::advance(double seconds, std::string& error, unsigned* completed_tick
     for (const auto& [id, entry] : actors_) step_agents_.push_back(entry.agent.get());
     if (before_steps) before_steps(static_cast<unsigned>(steps));
     for (int i = 0; i < steps; ++i) {
+        if (before_tick) before_tick();
         if (nm_world_step_agents(scene(), step_agents_.data(), static_cast<int>(step_agents_.size()),
                                  static_cast<float>(tick), 0) < 0) {
             // The SDK can have advanced some actors before signalling failure.
