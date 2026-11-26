@@ -159,6 +159,17 @@ Rig from_bind_bones(std::span<const BindBone> bones) {
     for (int required : {0,1,3,4,6,12,14,15,16,18,19,20}) {
         if (!mapped[required]) throw std::runtime_error("Unsupported humanoid bone names in SR2 rig");
     }
+    constexpr std::string_view palm_names[2][3] = {
+        {"L-Hand", "L-Finger2", "L-Finger3"}, {"R-Hand", "R-Finger2", "R-Finger3"}
+    };
+    for (int side = 0; side < 2; ++side) {
+        for (int i = 0; i < 3; ++i) {
+            const auto bone = std::find_if(rig.names.begin(), rig.names.end(),
+                [&](const auto& name) { return same_name(name, palm_names[side][i]); });
+            if (bone != rig.names.end())
+                rig.palm_bones[side][i] = static_cast<int>(bone - rig.names.begin());
+        }
+    }
     rig.parents = rig.native_parents;
     const auto root = rig.native_parents[rig.hips];
     if (root >= 0 && same_name(rig.names[root], "Root")) {
@@ -168,6 +179,27 @@ Rig from_bind_bones(std::span<const BindBone> bones) {
             if (rig.native_parents[i] == root) rig.parents[i] = rig.hips;
     }
     return rig;
+}
+
+std::optional<std::array<float, 3>> palm_center(const Rig& rig, std::span<const float> frames,
+                                                bool left) noexcept {
+    if (frames.size() != 7 * rig.names.size())
+        return std::nullopt;
+    std::array<const float*, 3> points{};
+    const auto& bones = rig.palm_bones[left ? 0 : 1];
+    for (std::size_t i = 0; i < bones.size(); ++i) {
+        if (bones[i] < 0 || static_cast<std::size_t>(bones[i]) >= rig.names.size())
+            return std::nullopt;
+        points[i] = frames.data() + 7 * bones[i];
+    }
+    std::array<float, 3> palm;
+    for (int axis = 0; axis < 3; ++axis) {
+        const float wrist = points[0][axis];
+        palm[axis] = wrist + 0.25f * ((points[1][axis] - wrist) + (points[2][axis] - wrist));
+        if (!std::isfinite(palm[axis]))
+            return std::nullopt;
+    }
+    return palm;
 }
 
 Rig read_archive_rig(const std::filesystem::path& archive, std::string_view stem) {

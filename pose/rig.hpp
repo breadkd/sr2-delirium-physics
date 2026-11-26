@@ -4,6 +4,7 @@
 #include <array>
 #include <cstdint>
 #include <filesystem>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <span>
@@ -22,6 +23,8 @@ struct Rig {
     // World bind frames, in Delirium metres, packed xyz + quaternion xyzw.
     std::vector<float> bind_frames;
     std::int32_t hips = -1;
+    // Left and right wrist and middle two knuckles, in asset bone order.
+    std::array<std::array<int, 3>, 2> palm_bones{{{-1, -1, -1}, {-1, -1, -1}}};
 };
 
 // Read an SR2 PC humanoid .rig_pc from the game's VFS, or from a local
@@ -36,6 +39,11 @@ struct BindBone {
 Rig from_bind_bones(std::span<const BindBone> bones);
 Rig read_archive_rig(const std::filesystem::path& archive,
                      std::string_view stem = "sr2_main_rig");
+
+// World-space palm centre between the wrist and the middle two knuckles.
+// Uses the coordinate basis of the supplied seven-float bone frames.
+std::optional<std::array<float, 3>> palm_center(const Rig& rig, std::span<const float> frames,
+                                                bool left) noexcept;
 
 // The operation is its own inverse. Both arrays have seven floats; in-place
 // conversion is supported. This changes both the position and rotation basis.
