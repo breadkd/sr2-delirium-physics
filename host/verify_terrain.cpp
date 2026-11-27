@@ -288,6 +288,11 @@ void verify_player(NmBuild *build, float walk_speed) {
 }
 
 void verify(const std::filesystem::path &gta_iv, const std::filesystem::path &data) {
+    constexpr Vec debris{.00898f,.00919f,.05289f};
+    require(small_loose_item(2, debris, {-.00095f,-.00129f,.01024f}, {}) &&
+                !small_loose_item(2, debris, {0,2,0}, {}) && !small_loose_item(2, debris, {}, {0,16,0}) &&
+                !small_loose_item(2, {.35f,.22f,.18f}, {}, {}) && !small_loose_item(5, debris, {}, {}),
+            "Slow loose debris, thrown objects and substantial platforms were not distinguished.");
     verify_native_shape_reader();
     verify_animated_feet();
     verify_double_sided_pavement();

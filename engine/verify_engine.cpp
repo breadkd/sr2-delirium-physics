@@ -1,5 +1,6 @@
 #include "delirium_world.hpp"
 #include "rig.hpp"
+#include "../mod/bump_response.hpp"
 #include "../mod/ragdoll_button.hpp"
 
 #include <algorithm>
@@ -7,6 +8,7 @@
 #include <chrono>
 #include <cmath>
 #include <iostream>
+#include <limits>
 #include <stdexcept>
 #include <xmmintrin.h>
 
@@ -14,6 +16,9 @@ void verify_landing_and_rest(sr2::engine::World& world, const sr2::pose::Rig& ri
 void verify_living_fall(sr2::engine::World& world, const sr2::pose::Rig& rig);
 void verify_vehicle_contacts(sr2::engine::World& world, const sr2::pose::Rig& rig);
 void verify_wound_contacts(sr2::engine::World& world, const sr2::pose::Rig& rig);
+void verify_armed_recoil(sr2::engine::World& world, const sr2::pose::Rig& rig);
+void verify_car_doors(sr2::engine::World& world, const sr2::pose::Rig& rig);
+void verify_physical_rise(sr2::engine::World& world, const sr2::pose::Rig& rig);
 
 namespace {
 
@@ -125,6 +130,168 @@ void verify_fit_modes(World& world, const Rig& rig, const SkeletonView& skeleton
     std::cout << "Collapsed-rig diagnostic: " << error << '\n';
 }
 
+struct BumpMotion {
+    float impulse{}, shared{}, peak_speed{}, com_quarter{}, com_half{}, hip_quarter{}, chest_half{};
+    float foot_travel{}, foot_lift{}, furthest{};
+    unsigned lean_ticks{}, stable_tick{}, fall_tick{};
+};
+
+BumpMotion measure_bump(World& world, const Rig& rig, const SkeletonView& skeleton, int struck,
+                        sr2::player_contact::Vec offset, sr2::player_contact::Vec direction,
+                        float closing) {
+    using namespace sr2::player_contact;
+    constexpr ActorId id = 39;
+    std::string error;
+    check(world.start(id, skeleton, rig.bind_frames, {}, 0, Reaction::balance, error), error);
+    auto* actor = world.actor(id);
+    const auto position = [actor](int part) {
+        Vec point{};
+        check(nm_agent_get_part_transform(actor, part, point.data(), nullptr) == 0, "Missing bump test part.");
+        return point;
+    };
+
+    const Vec normal = normalize(direction);
+    const Vec point = add(position(struck), offset);
+    const Vec hip = position(0), chest = position(10);
+    const std::array<Vec, 2> feet{position(3), position(6)};
+    Vec start{}, before{};
+    check(nm_agent_get_com(actor, start.data(), before.data()) == 0, "Missing initial bump velocity.");
+    const float mass = nm_agent_get_mass(actor);
+    int part = -1;
+    BumpMotion motion;
+    motion.impulse = sr2::bump_response::apply(actor, point, direction, closing, &part, &motion.shared);
+    check(part == struck && motion.shared > 0.f && motion.impulse > motion.shared &&
+          motion.impulse - motion.shared <= 30.001f && motion.impulse <= mass * 2.81f,
+          "Invalid local or shared impulse for a fitted standing contact.");
+    Vec center{}, velocity{};
+    check(nm_agent_get_com(actor, center.data(), velocity.data()) == 0 &&
+          length(sub(center, start)) < .00001f &&
+          length(sub(sub(velocity, before), mul(normal, motion.shared / mass))) < .0001f,
+          "A shared standing impulse changed position instantly or transferred the wrong momentum.");
+    motion.lean_ticks = sr2::bump_response::begin_lean(actor, world.scene(), direction, closing);
+
+    for (unsigned tick = 1; tick <= 180; ++tick) {
+        run(world, 1, 1.0 / 60);
+        if (tick == motion.lean_ticks)
+            sr2::bump_response::end_lean(actor, world.scene());
+        check(nm_agent_get_com(actor, center.data(), velocity.data()) == 0, "Missing bump motion.");
+        const float displacement = dot(sub(center, start), normal);
+        motion.furthest = std::max(motion.furthest, displacement);
+        if (tick <= 3)
+            motion.peak_speed = std::max(motion.peak_speed, dot(sub(velocity, before), normal));
+        if (tick == 15) {
+            motion.com_quarter = displacement;
+            motion.hip_quarter = dot(sub(position(0), hip), normal);
+        }
+        if (tick == 30) {
+            motion.com_half = displacement;
+            motion.chest_half = dot(sub(position(10), chest), normal);
+        }
+        if (tick <= 60) {
+            for (unsigned k = 0; k < feet.size(); ++k) {
+                const Vec step = sub(position(k ? 6 : 3), feet[k]);
+                if (tick <= 30)
+                    motion.foot_travel = std::max(motion.foot_travel, std::hypot(step[0], step[1]));
+                motion.foot_lift = std::max(motion.foot_lift, step[2]);
+            }
+        }
+        sr2::engine::RiseState state{};
+        check(world.rise_state(id, state), "Missing standing response posture.");
+        if (!motion.stable_tick && tick >= 24 && state.stable && nm_agent_is_settled(actor) == 1)
+            motion.stable_tick = tick;
+        if (!motion.fall_tick && nm_agent_has_fallen(actor) == 1)
+            motion.fall_tick = tick;
+    }
+    std::cout << "Standing bump part " << part << " at " << closing << " m/s: " << motion.impulse
+              << " N s (" << motion.shared << " shared), early COM " << motion.peak_speed
+              << " m/s, COM at 0.25/0.50 s " << motion.com_quarter << '/' << motion.com_half
+              << " m, hip at 0.25 s " << motion.hip_quarter << " m, chest at 0.50 s "
+              << motion.chest_half << " m, foot travel (0.5 s)/lift (1 s) " << motion.foot_travel << '/' << motion.foot_lift
+              << " m, settled/fell at ticks " << motion.stable_tick << '/' << motion.fall_tick << ".\n";
+    world.stop(id);
+    return motion;
+}
+
+void verify_standing_bump(World& world, const Rig& rig, const SkeletonView& skeleton) {
+    using Vec = sr2::player_contact::Vec;
+    constexpr ActorId id = 39;
+    constexpr Vec front{0.f, -2.f, 0.f}; // non-unit inward normal
+    constexpr Vec shoulder{-.13f, .06f, .07f}, hand{.14f, .06f, .07f}, chest_mark{0.f, .1f, 0.f};
+    std::string error;
+
+    // These are normal closing speeds. A fast player brushing a fingertip
+    // may close at just 0.7 m/s. Matching each part and point across gaits
+    // isolates whole-body transfer from the struck limb's angular response.
+    const auto graze = measure_bump(world, rig, skeleton, 20, hand, front, .7f);
+    const auto walk = measure_bump(world, rig, skeleton, 10, chest_mark, front, 1.4f);
+    const auto hand_jog = measure_bump(world, rig, skeleton, 20, hand, front, 2.62f);
+    const auto jog = measure_bump(world, rig, skeleton, 14, shoulder, front, 3.5f);
+    const auto run_bump = measure_bump(world, rig, skeleton, 14, shoulder, front, 5.67f);
+    const auto side = measure_bump(world, rig, skeleton, 10, {-.14f, 0.f, .015f}, {1.f, 0.f, 0.f}, 5.67f);
+    const auto sprint = measure_bump(world, rig, skeleton, 10, chest_mark, front, 10.53f);
+
+    check(graze.lean_ticks == 0 && graze.furthest < .12f && graze.stable_tick &&
+          walk.lean_ticks == 0 && walk.peak_speed > .25f && walk.chest_half > .07f &&
+          walk.furthest < .25f && walk.stable_tick && !walk.fall_tick,
+          "A glancing bump drifted away, or ordinary walking failed to jostle and recover upright.");
+    check(hand_jog.impulse - hand_jog.shared < .5f && hand_jog.com_quarter > .10f &&
+          hand_jog.com_half > .2f && hand_jog.foot_lift > .06f && hand_jog.stable_tick,
+          "A small local hand impulse swallowed the body collision or failed to produce a step.");
+    check(jog.lean_ticks > hand_jog.lean_ticks && run_bump.lean_ticks > jog.lean_ticks &&
+          sprint.lean_ticks > run_bump.lean_ticks && sprint.lean_ticks <= 12 &&
+          jog.peak_speed > walk.peak_speed * 1.6f && run_bump.peak_speed > jog.peak_speed * 1.3f &&
+          jog.stable_tick && !jog.fall_tick && run_bump.stable_tick && !run_bump.fall_tick,
+          "Jog and run did not produce distinct steps followed by a supported recovery.");
+    check(run_bump.com_quarter > .28f && run_bump.com_half > .48f && run_bump.hip_quarter > .27f &&
+          run_bump.chest_half > .45f && run_bump.foot_travel > .35f && run_bump.foot_lift > .06f &&
+          side.hip_quarter > .25f && side.chest_half > .48f && side.foot_travel > .35f &&
+          sprint.com_quarter > run_bump.com_quarter && sprint.com_half > run_bump.com_half,
+          "A direct frontal or side impact failed to displace the torso and step within half a second.");
+
+    // A native controller mark can be more than 45 cm from the nearest
+    // fitted part's centre, while the genuine inward normal still hits skin
+    // within the standing controller's own 42.5 cm radius.
+    check(world.start(id, skeleton, rig.bind_frames, {}, 0, Reaction::balance, error), error);
+    auto* actor = world.actor(id);
+    Vec chest{}, center{};
+    check(nm_agent_get_part_transform(actor, 10, chest.data(), nullptr) == 0, "Missing chest for shell contact.");
+    const Vec stale{chest[0] + 8.f, chest[1], chest[2]};
+    int hit_part = 99;
+    float shared = 99.f;
+    check(sr2::bump_response::apply(actor, stale, front, 5.f, &hit_part, &shared) == 0.f &&
+          hit_part == -1 && shared == 0.f && sr2::bump_response::apply(actor, chest, {}, 5.f) == 0.f &&
+          sr2::bump_response::apply(actor, chest, front, 0.f) == 0.f &&
+          sr2::bump_response::apply(actor, chest, front, -1.f) == 0.f &&
+          sr2::bump_response::apply(actor, chest, front, std::numeric_limits<float>::infinity()) == 0.f &&
+          sr2::bump_response::begin_lean(actor, world.scene(), {0.f, 0.f, 1.f}, 5.f) == 0 &&
+          sr2::bump_response::begin_lean(actor, world.scene(), front, 2.49f) == 0,
+          "An invalid, stationary or receding contact started a standing response.");
+    const Vec mark{chest[0], chest[1] - .49f, chest[2]};
+    const int nearest = nm_agent_nearest_part(actor, mark.data());
+    check(nm_agent_get_part_transform(actor, nearest, center.data(), nullptr) == 0 &&
+          sr2::player_contact::length(sr2::player_contact::sub(mark, center)) > .45f,
+          "The standing shell fixture must exceed the old centre cutoff.");
+    const Vec end{mark[0], mark[1] + .425f, mark[2]};
+    Vec surface{};
+    const int expected_part = nm_agent_raycast(actor, mark.data(), end.data(), surface.data(), nullptr);
+    check(expected_part >= 0 && sr2::bump_response::apply(actor, mark, {0.f, -1.f, 0.f}, 4.076f, &hit_part) == 0.f &&
+          hit_part == -1, "An outward or missed native shell ray pushed the body.");
+    const Vec inherited{.4f, -.2f, 0.f};
+    check(nm_agent_add_velocity(actor, inherited.data()) == 0, "Missing inherited standing motion.");
+    Vec before{}, after{};
+    check(nm_agent_get_com(actor, nullptr, before.data()) == 0, "Missing pre-contact velocity.");
+    const float delivered = sr2::bump_response::apply(actor, mark, {0.f, 1.f, 0.f}, 4.076f, &hit_part, &shared);
+    check(delivered > 0.f && hit_part == expected_part && nm_agent_get_com(actor, nullptr, after.data()) == 0 &&
+          std::abs(after[0] - before[0]) < .0001f &&
+          std::abs(after[1] - before[1] - shared / nm_agent_get_mass(actor)) < .0001f &&
+          std::abs(after[2] - before[2]) < .0001f,
+          "The native shell's inward contact missed the body or replaced its existing movement.");
+    std::cout << "Standing controller shell reached fitted part " << hit_part << " at "
+              << sr2::player_contact::length(sr2::player_contact::sub(mark, surface))
+              << " m and delivered " << delivered << " N s.\n";
+    world.stop(id);
+}
+
 } // namespace
 
 int wmain(int argc, wchar_t** argv) {
@@ -179,6 +346,7 @@ int wmain(int argc, wchar_t** argv) {
               "The F10 balance task lost its stance after a small push.");
         std::cout << "Six-second balance check with a lateral push: lowest hip " << lowest_hip << " m.\n";
         world->stop(37);
+        verify_standing_bump(*world, rig, skeleton);
 
         const auto first = at(rig, -1.5f, 2.f), second = at(rig, 1.5f, 2.f);
         const auto previous = at(rig, -1.5f - 1.f / 60.f, 2.f);
@@ -221,6 +389,9 @@ int wmain(int argc, wchar_t** argv) {
         verify_landing_and_rest(*world, rig);
         verify_vehicle_contacts(*world, rig);
         verify_wound_contacts(*world, rig);
+        verify_armed_recoil(*world, rig);
+        verify_car_doors(*world, rig);
+        verify_physical_rise(*world, rig);
         check(nm_world_set_mesh(world->scene(), 0, floor, 4, triangles, 2, nullptr) == 0, "Could not restore the test floor.");
         for (ActorId i = 0; i < 12; ++i) {
             auto frame = at(rig, static_cast<float>(i % 4) * 1.8f - 2.7f, 1.8f);

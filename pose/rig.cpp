@@ -1,4 +1,5 @@
 #include "rig.hpp"
+#include "rig_math.hpp"
 
 #include <algorithm>
 #include <array>
@@ -68,33 +69,13 @@ Bytes read_range(std::ifstream& file, std::uint64_t file_size, std::uint64_t beg
     return data;
 }
 
-struct Vec3 { float x, y, z; };
-struct Quat { float x, y, z, w; };
-Vec3 read3(const float* a) { return {a[0], a[1], a[2]}; }
-Quat read4(const float* a) { return {a[0], a[1], a[2], a[3]}; }
-void write(float* a, Vec3 v) { a[0] = v.x; a[1] = v.y; a[2] = v.z; }
-void write(float* a, Quat q) { a[0] = q.x; a[1] = q.y; a[2] = q.z; a[3] = q.w; }
-Vec3 operator+(Vec3 a, Vec3 b) { return {a.x+b.x, a.y+b.y, a.z+b.z}; }
-Vec3 operator-(Vec3 a, Vec3 b) { return {a.x-b.x, a.y-b.y, a.z-b.z}; }
-Vec3 operator*(Vec3 a, float scale) { return {a.x*scale, a.y*scale, a.z*scale}; }
-Vec3 cross(Vec3 a, Vec3 b) { return {a.y*b.z-a.z*b.y, a.z*b.x-a.x*b.z, a.x*b.y-a.y*b.x}; }
-float dot(Vec3 a, Vec3 b) { return a.x*b.x + a.y*b.y + a.z*b.z; }
-Vec3 rotate(Quat q, Vec3 v) {
-    const Vec3 xyz{q.x,q.y,q.z};
-    const Vec3 twice_cross = cross(xyz,v) * 2.f;
-    return v + twice_cross * q.w + cross(xyz,twice_cross);
-}
-Quat compose(Quat a, Quat b) {
-    const Vec3 av{a.x,a.y,a.z}, bv{b.x,b.y,b.z};
-    const Vec3 xyz = av*b.w + bv*a.w + cross(av,bv);
-    return {xyz.x, xyz.y, xyz.z, a.w*b.w - dot(av,bv)};
-}
-bool normalize(Quat& q) {
-    const float norm_sq = q.x*q.x + q.y*q.y + q.z*q.z + q.w*q.w;
-    if (!std::isfinite(norm_sq) || norm_sq < 1.e-12f) return false;
-    const float scale = 1.f / std::sqrt(norm_sq);
-    q = {q.x*scale, q.y*scale, q.z*scale, q.w*scale};
-    return true;
+using namespace detail;
+
+void rotate_frame(float* frame, Vec3 pivot, Quat turn) {
+    write(frame, pivot + rotate(turn, read3(frame) - pivot));
+    auto rotated = compose(turn, read4(frame + 3));
+    normalize(rotated);
+    write(frame + 3, rotated);
 }
 
 } // namespace
@@ -200,6 +181,96 @@ std::optional<std::array<float, 3>> palm_center(const Rig& rig, std::span<const 
             return std::nullopt;
     }
     return palm;
+}
+
+bool place_palm(const Rig& rig, std::span<float> frames, bool left,
+                std::array<float, 3> target, float weight) noexcept {
+    // The native driver accepts up to 512 asset bones. An active LOD is smaller.
+    enum class Segment : std::uint8_t { other, upper_arm, forearm };
+    std::array<Segment, 512> segments{};
+    const auto count = rig.native_parents.size();
+    if (!count || count > segments.size() || rig.parts.size() != count || frames.size() != 7 * count ||
+        !std::isfinite(weight) || !std::all_of(target.begin(), target.end(), [](float x) { return std::isfinite(x); }))
+        return false;
+    if (weight <= 0.f) return true;
+    const auto palm = palm_center(rig, frames, left);
+    if (!palm) return false;
+
+    const int upper_part = left ? 14 : 18;
+    int shoulder = -1, elbow = -1;
+    for (int bone = 0; bone < static_cast<int>(count); ++bone) {
+        const int parent = rig.native_parents[bone];
+        if (parent < -1 || parent >= bone) return false;
+        auto& segment = segments[bone];
+        if (parent >= 0) segment = segments[parent];
+        const int part = rig.parts[bone];
+        if (part == upper_part) {
+            if (shoulder >= 0) return false;
+            shoulder = bone;
+            segment = Segment::upper_arm;
+        } else if (part == upper_part + 1) {
+            if (elbow >= 0 || segment != Segment::upper_arm) return false;
+            elbow = bone;
+            segment = Segment::forearm;
+        }
+        if (segment == Segment::other) continue;
+        // Attachments move with their parent. A mapped torso or opposite limb
+        // inside this branch denotes an incompatible hierarchy.
+        if (part >= 0 && (part < upper_part || part > upper_part + 2)) return false;
+        const float* frame = frames.data() + 7 * bone;
+        auto rotation = read4(frame + 3);
+        if (!std::isfinite(frame[0]) || !std::isfinite(frame[1]) || !std::isfinite(frame[2]) ||
+            !normalize(rotation)) return false;
+    }
+    if (shoulder < 0 || elbow < 0) return false;
+    for (const int bone : rig.palm_bones[left ? 0 : 1]) {
+        if (bone < 0 || static_cast<std::size_t>(bone) >= count || segments[bone] != Segment::forearm)
+            return false;
+    }
+
+    const Vec3 pivot = read3(frames.data() + 7 * shoulder);
+    const Vec3 joint = read3(frames.data() + 7 * elbow);
+    const Vec3 hand = read3(palm->data());
+    const Vec3 upper = joint - pivot, forearm = hand - joint;
+    const float upper_length = length(upper), lower_length = length(forearm);
+    if (!std::isfinite(upper_length) || !std::isfinite(lower_length) || upper_length < .001f || lower_length < .001f)
+        return false;
+    const Vec3 destination = hand + (read3(target.data()) - hand) * std::min(weight, 1.f) - pivot;
+    const float requested = length(destination);
+    if (!std::isfinite(requested)) return false;
+    Vec3 current = unit(hand - pivot);
+    if (dot(current, current) < .5f) current = unit(upper);
+    const Vec3 direction = requested > 1.e-6f ? destination * (1.f / requested) : current;
+
+    // Transport the current elbow plane as the reach turns. A straight arm has
+    // no unique bend plane, so use the animated forearm's orientation there.
+    Vec3 bend_axis = cross(upper, forearm);
+    if (dot(bend_axis, bend_axis) < 1.e-9f)
+        bend_axis = rotate(read4(frames.data() + 7 * elbow + 3), {0, 0, 1});
+    const auto aim = swing(current, direction, bend_axis);
+    const auto aligned = rotate(aim, upper);
+    Vec3 bend = unit(aligned - direction * dot(aligned, direction));
+    if (dot(bend, bend) < .5f) {
+        bend = unit(cross(rotate(aim, bend_axis), direction));
+        if (dot(bend, bend) < .5f) bend = perpendicular(direction);
+    }
+
+    // Solve the shoulder/elbow triangle with its measured lengths. Using the
+    // palm as the endpoint preserves the pose of the wrist and every finger.
+    const float reach = std::clamp(requested, std::abs(upper_length - lower_length) + 1.e-5f,
+                                   upper_length + lower_length - 1.e-5f);
+    const float along = std::clamp((upper_length * upper_length - lower_length * lower_length + reach * reach) /
+                                  (2.f * reach), -upper_length, upper_length);
+    const auto new_upper = direction * along + bend * std::sqrt(std::max(0.f, upper_length * upper_length - along * along));
+    const auto upper_turn = swing(upper, new_upper, bend_axis);
+    const auto lower_turn = swing(rotate(upper_turn, forearm), direction * reach - new_upper, rotate(aim, bend_axis));
+    for (std::size_t bone = shoulder; bone < count; ++bone) {
+        if (segments[bone] == Segment::other) continue;
+        float* frame = frames.data() + 7 * bone;
+        rotate_frame(frame, pivot, upper_turn);
+        if (segments[bone] == Segment::forearm) rotate_frame(frame, pivot + new_upper, lower_turn);
+    }
+    return true;
 }
 
 Rig read_archive_rig(const std::filesystem::path& archive, std::string_view stem) {

@@ -53,6 +53,8 @@ class WorldCollision {
     // The stable SDK contact index resolves to the game's generation-bearing
     // vehicle handle. Speed is the native OBB centre's velocity in m/s.
     std::uint32_t vehicle_for_box(int index, float *speed = nullptr) const noexcept;
+    // Door constraints can attach only to a vehicle submitted in the current update.
+    int active_box_for_vehicle(std::uint32_t vehicle) const noexcept;
     // Discard cached samples when the game unloads a level.
     void reset() noexcept;
 

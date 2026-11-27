@@ -1,6 +1,6 @@
 # Delirium Physics for Saints Row 2
 
-Delirium Physics brings active ragdolls to the Windows PC version of Saints Row 2. Players and NPCs try to keep their balance, brace for falls and react to punches, gunshots, explosions and moving vehicles. You can push a fallen NPC by walking into them, or press **F10** on foot to try balancing your own character. The integration has been tested in single-player with Saints Row 2: Juiced 9.3.2.
+Delirium Physics brings active ragdolls to the Windows PC version of Saints Row 2. Players and NPCs try to keep their balance, brace for falls and react to punches, gunshots, explosions and moving vehicles. Run into a pedestrian to make them stumble, walk into a fallen NPC to push them, or press **F10** on foot to try balancing your own character. The integration has been tested in single-player with Saints Row 2: Juiced 9.3.2.
 
 ## Install on Windows
 
@@ -15,13 +15,23 @@ To update an installer-managed copy, open the latest installer and click **Updat
 
 ## How ragdolls work
 
-At takeover the mod fits Delirium's 21 body parts to the character's current animated pose, transfers the limb velocities, and gives the solver control of the model and the game's eleven collision bodies. Active characters share a 60 Hz physics clock. SR2 still decides health, weapon damage, death, recovery animations and despawning. The player keeps normal on-foot controls until SR2 puts them into a ragdoll.
+At takeover the mod fits Delirium's 21 body parts to the character's current animated pose, transfers the limb velocities, and gives the solver control of the model and the game's eleven collision bodies. Active characters share a 60 Hz physics clock. SR2 handles health, weapon damage, death and despawning. The player keeps normal on-foot controls until SR2 puts them into a ragdoll.
+
+If a surviving NPC catches their balance, they can go straight back to walking. On the ground, Delirium uses SR2's face-up or face-down motion to guide the NPC's muscles. Their body stays under physics control as they rise, and SR2 takes over walking once they can stand on their own.
 
 When an NPC survives a gunshot, Delirium tracks the wound as the struck limb moves. A leg shot makes the NPC give way and reach down to hold the injured leg. The reach uses the palm position from the NPC's own model. To see it in free roam, fire a single pistol round into a standing NPC's thigh or calf and give them time to react.
 
+An NPC already fighting you can keep a drawn pistol, SMG, rifle or shotgun during a knockdown. The free hand reaches for the wound while the gun hand tracks you. They can fire from the ground once they can see you and line up the barrel. They use the same weapon and magazine. Semiautomatic pistols fire spaced single shots. The AK usually fires two or three rounds, then pauses about a second or two to aim again. Taking cover or losing sight of you can cut a burst short. Each shot kicks the gun arm back. An AK burst lifts the barrel more than a pistol shot, and a moving arm gives shots more spread.
+
+If the free hand itself is hurt, they draw it toward their chest. For a hit squarely in the middle of the back, they reach toward the shoulder on the free-hand side. The hand can stay in front of that shoulder, especially while the other arm is holding up a rifle.
+
 When a car hits a standing pedestrian, SR2 handles the initial impact and damage. Once Delirium takes over, the moving car pushes the pedestrian through Delirium's solver. SR2's chassis and suspension ignore the rigid bodies that mirror the Delirium pose, so the wheels can reach the pavement beneath the pedestrian.
 
-Walk or run into a ragdolled NPC to push the body at the point of contact. The mod tracks the player's on-foot collision shape, animated shoes and shins against the NPC's moving limbs. Dead NPCs can settle and wake again on contact while they occupy one of SR2's ragdoll slots. SR2 can reclaim those slots as more characters fall. The character model and its collision bodies share an interpolated pose between Delirium's physics updates.
+If someone tries to pull you out of the driver's seat, accelerate as they reach the door handle. They can catch it with both hands and drag alongside the car while you keep driving. They let go as you pick up speed or after a few seconds. If you stay parked, the carjacking plays out normally. You can try this in a taxi or an SUV without a special key.
+
+Walk or run into a standing pedestrian to start a Delirium balance reaction. A slow bump jostles them. A direct sprint pushes their whole body in the direction of impact while the shoulder or arm you hit reacts locally. Their footing determines whether they catch themselves or fall. Step clear and run back into them to try another hit.
+
+Walking into a ragdolled NPC pushes the body through the player's collision shape, animated shoes and shins. Dead NPCs can settle and wake again on contact while they occupy one of SR2's ragdoll slots. SR2 can reclaim those slots as more characters fall. The character model and its collision bodies share an interpolated pose between Delirium's physics updates.
 
 ## Ragdoll on command
 
@@ -39,12 +49,6 @@ Original header flags   473FA71D11A9873165D0F56CD88AF448D0D4398120C83AC29547033E
 ```
 
 Each player needs their own copy of GTA IV for PC. Delirium supports versions 1.2.0.59 and 1.0.8.0. The installer prepares the solver inputs from the player's installation. The integration was developed against Delirium 0.9.3, revision `23aea85bc761c11b6d3798725ef42364e31ffeb4`. [Delirium upstream and requirements](https://github.com/PVCPC/delirium-physics/tree/23aea85bc761c11b6d3798725ef42364e31ffeb4)
-
-## Checking the installation
-
-Once in game, a `Delirium takeover` entry in `%LOCALAPPDATA%\SR2Delirium\host.log` identifies the character controlled by Delirium. `Applied Delirium pose` records the simulated transforms read back from SR2's collision bodies. `Applied Delirium render pose` records bone matrices written to the model and skinning palettes. The `ticks` counter measures SR2 simulation substeps for that ragdoll. The log also identifies characters that kept the native ragdoll and gives the reason.
-
-For a surviving NPC, `Delirium gunshot reaction` records the hit region and the hand reaching for the wound. During a longer hold, `Delirium wound hold` records the distance in metres from that palm to the moving mark at one and two seconds of simulation.
 
 ## Building from source
 

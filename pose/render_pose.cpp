@@ -37,11 +37,16 @@ Vector project(const Matrix& reciprocal, Vector v) noexcept {
 bool finite(Vector v) noexcept { return std::isfinite(v[0]) && std::isfinite(v[1]) && std::isfinite(v[2]); }
 }
 
-bool write_render_pose(Bytes image, Bytes human, std::span<const float> frames, RenderMetrics& result) noexcept {
+bool write_render_pose(Bytes image, Bytes human, std::span<const float> frames, RenderMetrics& result,
+                       Vector world_offset, RenderState allowed) noexcept {
     result = {};
     if (!image || !human) return false;
     const auto state = field<std::uint8_t>(human, 0x595);
-    if (state != 1 && state != 2) return false;
+    if (allowed == RenderState::standing_handoff) {
+        if (state != 0) return false;
+    } else if (state != 1 && state != 2 && !(state == 3 && allowed == RenderState::physical_rise)) {
+        return false;
+    }
     const auto animation = field<Bytes>(human, 0x5e0);
     if (!animation) return false;
     const int handle = field<int>(animation, 0);
@@ -77,6 +82,7 @@ bool write_render_pose(Bytes image, Bytes human, std::span<const float> frames, 
         Vector position;
         change_frame_basis(frames.data() + 7*bone, sdk_frame);
         if (!to_sr2_transform(sdk_frame, rotation, position.data())) return false;
+        position = add(position, world_offset);
         auto& m = new_model[i];
         const auto old = field<Matrix>(model, i*sizeof(Matrix));
         m.position = project(reciprocal, subtract(position, entity.position));

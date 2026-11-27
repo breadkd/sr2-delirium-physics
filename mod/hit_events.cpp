@@ -1,4 +1,5 @@
 #include "hit_events.hpp"
+#include "armed_native.hpp"
 #include "delirium_physics.h"
 #include "player_contact.hpp"
 #ifndef NOMINMAX
@@ -437,6 +438,10 @@ void __cdecl capture_shot(BeforeDamage* before, Object human, Object event) noex
     shot.set = task->set;
     shot.task_force = task->force;
     shot.was_ragdolled = active_before_shot(human) != 0;
+    // The damage response can replace the NPC's attack order and unequip the
+    // held item before a ragdoll exists. Read the genuine pre-hit combat state.
+    if (before->previous_health > 0.f && std::isfinite(before->previous_health) && native::npc(human))
+        armed_native::note_firearm_target(human);
     // The callbacks share a thread. A ray that missed or was used by a
     // different victim/entry point must never supply this victim's body side.
     const DWORD now = GetTickCount();

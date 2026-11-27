@@ -10,4 +10,6 @@ The x86 build applies `engine/sr2-sdk.patch` from the companion source ZIP. It e
 
 The patch also adds an optional wound hold to Delirium's shot response. The SR2 integration supplies the point on the struck body part and the palm centres from the character model. Delirium applies the reach through its articulated body and collision solver.
 
+The door grab uses Delirium's Playroom taxi-grab task. SR2 supplies the animated handle and the two palms from the character model. The SDK patch lets the hands and forearms reach that handle inside SR2's simplified vehicle collision box. The integration adjusts the skinned elbows and shoulders to meet the two grip points while preserving the character's arm lengths.
+
 The optional Ultimate ASI Loader is downloaded separately from ThirteenAG's v10.0.5 release. Select the 32-bit `Ultimate-ASI-Loader-NoPDB.zip`. Its archive SHA-256 is `2e53d6029936f0bb8bebbdd456ed7038e8f741ec2725e126ed4c9ad0dd31d96a`. Its `dinput8.dll` SHA-256 is `9223bc8eb76e7a5c896806fbfb0433b1a29a36123c8d3034e76a820ceb858780`. Place it beside `SR2_pc.exe` when the game needs an ASI loader. The installer reuses any existing file at that path. [Official loader release and source](https://github.com/ThirteenAG/Ultimate-ASI-Loader/releases/tag/v10.0.5)

@@ -57,8 +57,11 @@ function New-VerifiedZip($Table,[string]$Path) {
     } finally { if ([IO.File]::Exists($tmp)) { [IO.File]::Delete($tmp) } }
 }
 
-Check-Win32 $Asi @('InitializeASI','delirium_physics.dll','nm_agent_hold_wound','nm_agent_set_wound_palms','nm_agent_set_wound_target')
-Check-Win32 $dll @('nm_world_step_agents','nm_rig_pose','nm_unlock','nm_agent_get_capsule_transforms','nm_agent_hold_wound','nm_agent_set_wound_palms','nm_agent_set_wound_target','nm_agent_wound_state')
+$doorApi = @('nm_agent_task_car_door','nm_agent_car_door_state','nm_agent_car_door_target','nm_agent_car_door_palms','nm_agent_car_door_pins','nm_agent_car_door_release')
+$riseApi = @('nm_agent_muscle_rise','nm_agent_resume_standing','nm_rig_incoming')
+$aimApi = @('nm_agent_begin_prop_aim','nm_agent_prop_aim_target','nm_agent_prop_aim_state','nm_agent_prop_aim_up','nm_agent_prop_aim_get_up')
+Check-Win32 $Asi (@('InitializeASI','delirium_physics.dll','nm_agent_hold_wound','nm_agent_set_wound_palms','nm_agent_set_wound_target') + $doorApi + $riseApi + $aimApi)
+Check-Win32 $dll (@('nm_world_step_agents','nm_rig_pose','nm_unlock','nm_agent_get_capsule_transforms','nm_agent_hold_wound','nm_agent_set_wound_palms','nm_agent_set_wound_target','nm_agent_wound_state') + $doorApi + $riseApi + $aimApi)
 $binary = [ordered]@{}
 Add-File $binary 'scripts/SR2Delirium.asi' $Asi
 Add-File $binary 'delirium_physics.dll' $dll

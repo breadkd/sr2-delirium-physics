@@ -45,6 +45,11 @@ Rig read_archive_rig(const std::filesystem::path& archive,
 std::optional<std::array<float, 3>> palm_center(const Rig& rig, std::span<const float> frames,
                                                 bool left) noexcept;
 
+// Rotate one native shoulder and elbow to bring the rendered palm toward a world
+// target. Weight ranges from zero to one. The wrist and fingers follow the forearm.
+bool place_palm(const Rig& rig, std::span<float> frames, bool left,
+                std::array<float, 3> target, float weight) noexcept;
+
 // The operation is its own inverse. Both arrays have seven floats; in-place
 // conversion is supported. This changes both the position and rotation basis.
 void change_frame_basis(const float* source, float* destination) noexcept;

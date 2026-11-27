@@ -14,8 +14,8 @@ using System.Windows.Forms;
 [assembly: AssemblyTitle("Delirium Physics for Saints Row 2")]
 [assembly: AssemblyProduct("Delirium Physics for Saints Row 2")]
 [assembly: AssemblyDescription("Windows installer for the Saints Row 2 single-player mod")]
-[assembly: AssemblyVersion("0.2.0.0")]
-[assembly: AssemblyFileVersion("0.2.0.0")]
+[assembly: AssemblyVersion("0.5.0.0")]
+[assembly: AssemblyFileVersion("0.5.0.0")]
 
 namespace SR2Delirium.Setup
 {
@@ -82,6 +82,8 @@ namespace SR2Delirium.Setup
             var info = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe"), Arguments(args));
             info.WorkingDirectory = folder;
             info.UseShellExecute = false;
+            // Windows PowerShell must discover its own modules when setup was launched from PowerShell 7.
+            info.EnvironmentVariables.Remove("PSModulePath");
             info.CreateNoWindow = true;
             info.RedirectStandardError = true;
             info.RedirectStandardOutput = true;
