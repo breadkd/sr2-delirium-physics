@@ -57,6 +57,28 @@ namespace SR2Delirium.Setup
             return null;
         }
 
+        internal static string FindGog()
+        {
+            foreach (var view in new[] { RegistryView.Registry32, RegistryView.Registry64 })
+            {
+                using (var root = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, view))
+                using (var games = root.OpenSubKey(@"SOFTWARE\GOG.com\Games"))
+                {
+                    if (games == null) continue;
+                    foreach (string id in games.GetSubKeyNames())
+                    using (var game = games.OpenSubKey(id))
+                    {
+                        if (game == null) continue;
+                        string path = Locate(game.GetValue("path") as string, "SR2_pc.exe");
+                        if (path != null) return path;
+                    }
+                }
+            }
+            string programs = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86);
+            return Locate(Path.Combine(programs, @"GOG Galaxy\Games\Saints Row 2"), "SR2_pc.exe")
+                ?? Locate(Path.Combine(Path.GetPathRoot(programs), @"GOG Games\Saints Row 2"), "SR2_pc.exe");
+        }
+
         internal static string Locate(string path, string executable)
         {
             if (String.IsNullOrWhiteSpace(path)) return null;

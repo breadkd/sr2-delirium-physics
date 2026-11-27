@@ -10,15 +10,11 @@ $ErrorActionPreference = 'Stop'
 $game = (Get-Item -LiteralPath $GameDirectory).FullName
 $destinationPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Destination)
 $gameExe = Join-Path $game 'SR2_pc.exe'
-$gameHashes = @(
-    '7D119931C7356A534F7A1B903DD6F920E417249D128438E939EDB35B0DC2F244'
-    '473FA71D11A9873165D0F56CD88AF448D0D4398120C83AC29547033E80BEE422'
-)
 $loaderHash = '9223BC8EB76E7A5C896806FBFB0433B1A29A36123C8D3034E76A820CEB858780'
 
-if ($gameHashes -notcontains (Get-FileHash -LiteralPath $gameExe).Hash) {
-    throw 'The game directory must contain a supported Saints Row 2 Steam executable.'
-}
+$checker = if ($PackageDirectory) { Join-Path $PackageDirectory 'sr2_verify_build.exe' } else { Join-Path $PSScriptRoot '../build/mod/Release/sr2_verify_build.exe' }
+& $checker $gameExe
+if ($LASTEXITCODE -ne 0) { throw 'The game directory must contain a recognized Saints Row 2 PC 1.2 physics build.' }
 if ((Get-FileHash -LiteralPath $LoaderPath).Hash -ne $loaderHash) {
     throw 'Supply dinput8.dll from the x86 Ultimate ASI Loader v10.0.5 NoPDB release.'
 }

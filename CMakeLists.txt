@@ -30,6 +30,7 @@ target_compile_options(sr2_ragdolls PRIVATE /W4 /permissive- /arch:SSE2)
 target_include_directories(sr2_ragdolls PRIVATE host pose)
 target_link_libraries(sr2_ragdolls PRIVATE sr2_delirium_engine sr2_world_collision)
 sr2_add_asi(SR2Delirium sr2_ragdolls)
+add_dependencies(SR2Delirium sr2_verify_build)
 
 add_executable(verify_recovery EXCLUDE_FROM_ALL pose/verify_recovery.cpp pose/recovery_pose.cpp pose/standing_pose.cpp)
 target_compile_features(verify_recovery PRIVATE cxx_std_20)

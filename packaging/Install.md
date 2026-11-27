@@ -2,10 +2,10 @@
 
 ### Windows installer
 
-1. Install a supported Steam copy of Saints Row 2 and your own GTA IV for PC, version **1.2.0.59** or **1.0.8.0**. Close Saints Row 2 before running setup.
+1. Install the final PC 1.2 version of Saints Row 2 and your own GTA IV for PC, version **1.2.0.59** or **1.0.8.0**. **Juiced Patch is required** and can be installed in step 3. Close Saints Row 2 before running setup.
 2. Open **SR2Delirium-Setup.exe** on Windows 10 or 11. Check the detected game folders, or click **Browse** to select the corresponding game executable. [Download the Windows installer](https://github.com/breadkd/sr2-delirium-physics/releases/latest/download/SR2Delirium-Setup.exe)
-3. Click **Install**. Setup checks the x86 Visual C++ runtime, prepares your GTA IV data and adds the verified ASI loader if needed. The first character-data download is about 159 MiB. Windows may request permission to install the runtime or write to a protected game directory.
-4. Once setup reports **Installed**, start SR2 and press **F10** on foot in single-player.
+3. Choose **Install with Juiced** for Delirium and the official Juiced Patch 9.3.2. If Juiced is already installed, choose **Use installed Juiced** or **Update / repair**. Setup checks the patch and x86 Visual C++ runtime, prepares your GTA IV data and adds the verified ASI loader if needed. The first character-data download is about 159 MiB. Juiced adds 39 MiB.
+4. Once setup reports **Installed**, start SR2. On an original Steam copy, Juiced can show its own first-run update and Windows permission prompt. After the update finishes, start the game again through Steam. Press **F10** on foot in single-player.
 
 To upgrade an installer-managed copy, open the new EXE and choose **Update / repair**. Choose **Remove** to uninstall recorded mod files. Edited settings, pre-existing loaders and private character data are preserved. If you previously copied the mod files by hand, setup will identify any conflicting file by name. Back up the old mod files before moving those files out of the game folder and retrying.
 
@@ -18,21 +18,18 @@ To update an installer-managed copy, run `Manage-Mod.ps1` from the new ZIP with 
 The Windows x86 build uses Microsoft's Visual C++ v14 runtime. Install the current **x86** redistributable if Windows reports a missing `MSVCP140` or `VCRUNTIME140` DLL. [Microsoft's supported Visual C++ downloads](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist)
 
 ```powershell
-.\Manage-Mod.ps1 -GameDir 'C:\Program Files (x86)\Steam\steamapps\common\Saints Row 2' -InstallLoader
+.\Manage-Mod.ps1 -GameDir 'C:\Program Files (x86)\Steam\steamapps\common\Saints Row 2' -InstallLoader -IncludeJuiced
 ```
 
 If Windows PowerShell reports that scripts are disabled, use the command below to run this installer with the `RemoteSigned` policy for one process. For a downloaded release you trust, open the ZIP's Properties and select **Unblock** if Windows offers it, then extract the ZIP. [PowerShell execution policies](https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.core/about/about_execution_policies)
 
 ```powershell
-powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\Manage-Mod.ps1 -GameDir 'C:\Program Files (x86)\Steam\steamapps\common\Saints Row 2' -InstallLoader
+powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\Manage-Mod.ps1 -GameDir 'C:\Program Files (x86)\Steam\steamapps\common\Saints Row 2' -InstallLoader -IncludeJuiced
 ```
 
-Use the game directory containing `SR2_pc.exe`. The installer recognizes two SHA-256 hashes of the Steam executable. The two files have identical game code and differ only in the large-address-aware flag and PE checksum.
+Select the directory containing `SR2_pc.exe`. Setup recognizes the original Steam executable and checks the game code of other PC 1.2 builds, including copies installed elsewhere. Run `.\sr2_verify_build.exe "D:\Games\Saints Row 2\SR2_pc.exe"` to check a copy before installing. Delirium gameplay testing to date covers Steam.
 
-| Executable | SHA-256 |
-| --- | --- |
-| Steam executable from the Juiced installation used for gameplay testing | `7d119931c7356a534f7a1b903dd6f920e417249d128438e939edb35b0dc2f244` |
-| Steam executable with the original header | `473fa71d11a9873165d0f56cd88af448d0d4398120c83ac29547033e80bee422` |
+Use `-IncludeJuiced` to download and install the required patch, or use `-JuicedArchive "D:\Downloads\SR2_JUICED.zip"` for a previously downloaded official 9.3.2 ZIP. Omit both switches to use an existing Juiced installation. The same checksum applies to either download route. Setup preserves existing Juiced settings. When setup replaces the original `DFEngine.dll`, its backup is stored at `SR2Delirium-Backups\Juiced\DFEngine.dll` inside the game folder. Removing Delirium leaves Juiced installed. [Juiced release and documentation](https://github.com/kobraworksmodding/Saints-Row-2-Juiced-Patch/releases/tag/v9.3.2)
 
 Omit `-InstallLoader` if your setup already loads ASI mods. For offline loader installation, pass `-LoaderArchive C:\path\to\Ultimate-ASI-Loader-NoPDB.zip`. The installer verifies the archive and DLL before adding a new loader.
 
@@ -47,6 +44,8 @@ To change the button, set `RagdollKey` in the `[Delirium]` section of `SR2Deliri
 The mod uses `scripts\SR2Delirium.asi`, `delirium_physics.dll` and `SR2Delirium.ini` in the game installation. Runtime messages are written to `%LOCALAPPDATA%\SR2Delirium\host.log`.
 
 ### Manual installation
+
+Install Juiced Patch first and complete its first launch. Delirium checks the loaded patch before registering its physics callbacks. [Juiced Patch 9.3.2](https://github.com/kobraworksmodding/Saints-Row-2-Juiced-Patch/releases/tag/v9.3.2)
 
 Copy `scripts\SR2Delirium.asi` to the game's `scripts` folder and `delirium_physics.dll` beside `SR2_pc.exe`. Use an existing ASI loader or add the verified 32-bit `dinput8.dll` described in `ThirdParty.md`. Extract the official Delirium v0.9.3 Windows Playroom ZIP to its own folder. Run its executable once with your GTA IV directory to prepare the private data.
 

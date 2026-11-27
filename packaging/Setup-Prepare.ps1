@@ -2,14 +2,15 @@
 param(
     [Parameter(Mandatory)][string]$GameDir,
     [Parameter(Mandatory)][string]$GtaIV,
-    [Parameter(Mandatory)][string]$Data
+    [Parameter(Mandatory)][string]$Data,
+    [switch]$IncludeJuiced
 )
 
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 
-& (Join-Path $PSScriptRoot 'Manage-Mod.ps1') -GameDir $GameDir -CheckGame
+& (Join-Path $PSScriptRoot 'Manage-Mod.ps1') -GameDir $GameDir -CheckGame -IncludeJuiced:$IncludeJuiced
 $info = (Get-Item -LiteralPath (Join-Path $GtaIV 'GTAIV.exe')).VersionInfo
 $version = '{0}.{1}.{2}.{3}' -f $info.FileMajorPart,$info.FileMinorPart,$info.FileBuildPart,$info.FilePrivatePart
 if ($version -notin '1.2.0.59','1.0.8.0' -or !(Test-Path -LiteralPath (Join-Path $GtaIV 'pc') -PathType Container)) {

@@ -1,5 +1,7 @@
 # Third-party software
 
+Juiced Patch is a required dependency. Setup can reuse an existing installation or download Kobraworks' official 9.3.2 release. It checks `SR2_JUICED.zip` against SHA-256 `d5b3436122cf7fd602be7719ddc79bdcd24655a0e4f0e2ad630b196b31d1bc7f`. Juiced's license, asset exception and third-party notices are installed in `Juiced\Documentation`. [Official release](https://github.com/kobraworksmodding/Saints-Row-2-Juiced-Patch/releases/tag/v9.3.2) · [Corresponding source](https://github.com/kobraworksmodding/Saints-Row-2-Juiced-Patch/tree/v9.3.2)
+
 The Saints Row 2 integration is licensed under the GNU General Public License version 3 only. Its license is in `LICENSE`. The companion `SR2Delirium-Source.zip` contains the integration source and build scripts.
 
 The Windows x86 physics DLL is built from Delirium Physics 0.9.3, commit `23aea85bc761c11b6d3798725ef42364e31ffeb4`. Its license is GPL version 3 only with an additional permission for certain Unreal Engine combinations. The original terms are preserved in `LICENSE-Delirium`. The build script obtains this revision and uses its Cargo.lock. The binary package includes the Rust dependency notices in `Delirium-Notices.zip`. [Exact Delirium source](https://github.com/PVCPC/delirium-physics/tree/23aea85bc761c11b6d3798725ef42364e31ffeb4) · [Source archive](https://github.com/PVCPC/delirium-physics/archive/23aea85bc761c11b6d3798725ef42364e31ffeb4.tar.gz)
