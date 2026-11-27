@@ -2,7 +2,7 @@
 
 Delirium Physics brings active ragdolls to the Windows PC version of Saints Row 2. Players and NPCs try to keep their balance, brace for falls and react to punches, gunshots, explosions and moving vehicles. Run into a pedestrian to make them stumble, walk into a fallen NPC to push them, or press **F10** on foot to try balancing your own character. The integration has been tested in single-player with Saints Row 2: Juiced 9.3.2.
 
-## Install on Windows
+## Install v0.6.0 on Windows
 
 **Juiced Patch is required.** You need Windows 10 or 11, Saints Row 2 for PC with the final 1.2 physics build, and your own PC installation of **Grand Theft Auto IV**, version **1.2.0.59** or **1.0.8.0**. Setup can install Juiced for you. The first installation downloads Delirium's character-data exporter (about 159 MiB).
 
