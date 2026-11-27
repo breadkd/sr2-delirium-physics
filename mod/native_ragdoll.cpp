@@ -187,6 +187,9 @@ bool npc(Object human) noexcept {
     // The stock player-human predicate at 0x926600 checks both fields.
     return human && member<unsigned>(human, 0x4c) == 1 && member<unsigned char>(human, 0x3cc) != 1;
 }
+bool getting_up(Object human) noexcept {
+    return human && member<unsigned char>(human, 0x595) == 3;
+}
 Object human_for_owner(std::uint32_t owner) noexcept {
     if (!owner)
         return nullptr;
@@ -218,17 +221,80 @@ bool free_on_foot(Object human) noexcept {
 }
 
 bool request_on_foot_ragdoll(Object human, int duration_ms) noexcept {
-    if (!human || member<unsigned char>(human, 0x595) != 0 || !(member<float>(human, 0x1124) > 0.f) ||
-        !owned_locally(human) || !free_on_foot(human))
-        return false;
+    return human && free_on_foot(human) && request_native_ragdoll(human, duration_ms);
+}
+} // namespace
+
+bool animated_on_foot(Object human) noexcept {
+    return human && member<unsigned char>(human, 0x595) == 0 && free_on_foot(human);
+}
+
+bool place_upright(const Ragdoll& doll, Vec ground_origin, Vec forward) noexcept {
+    const auto human = doll.human;
+    if (!human || !doll.record || human_for_owner(doll.owner) != human ||
+        member<std::uint32_t>(doll.record, 0xf70) != doll.owner || !npc(human) ||
+        !finite(ground_origin) || !finite(forward) || !owned_locally(human) || !free_on_foot(human) ||
+        dead(doll) || member<unsigned char>(human, 0x591) != 7) return false;
+    const auto mode = member<unsigned char>(human, 0x595), state = member<unsigned char>(human, 0x592);
+    const bool from_ground = mode == 3 && state == 0x12;
+    const bool from_standing = (mode == 1 || mode == 2) && state == 0x11;
+    const auto controller = member<Object>(human, 0x570);
+    const float length = std::hypot(forward[0], forward[2]);
+    if ((!from_ground && !from_standing) || !controller || !member<Object>(controller, 8) ||
+        !member<Object>(controller, 0x10) || !member<Object>(controller, 0x14) ||
+        !std::isfinite(length) || length < 0.0001f) return false;
+
+    if (from_standing) {
+        // The direct handoff skips 0x9AD190. Restore the standing character
+        // shape and its ordinary interaction filter as the stock get-up does.
+        const auto set_posture = address(0x735ef0), set_filter = address(0x963090);
+        __asm {
+            mov ecx, controller
+            xor edi, edi
+            push 1
+            call set_posture
+            push 0
+            push 1
+            mov eax, human
+            call set_filter
+            add esp, 8
+        }
+    }
+    forward = {forward[0] / length, 0.f, forward[2] / length};
+    constexpr Vec up{0.f, 1.f, 0.f};
+    using SetBasis = void(__stdcall*)(Object, const Vec*, const Vec*);
+    reinterpret_cast<SetBasis>(address(0xbe4c80))(human + 0x20, &forward, &up);
+
+    // Use the same character/controller placement as stock recovery root
+    // motion at 0x9A5276. SR2 maintains three origin copies and the phantom.
+    const auto set_origin = address(0x95f090);
+    const Vec* origin = &ground_origin;
+    __asm {
+        push 0
+        push -1
+        push 0
+        push origin
+        mov eax, human
+        call set_origin
+        add esp, 16
+    }
+    constexpr std::array<int, 2> expired{-1, -1};
+    constexpr float complete = 1.f;
+    std::memcpy(human + 0xae8, expired.data(), sizeof(expired));
+    std::memcpy(human + 0x628, &complete, sizeof(complete));
+    return true;
+}
+
+bool request_native_ragdoll(Object human, int duration_ms) noexcept {
+    if (!human || duration_ms <= 0 || member<unsigned char>(human, 0x595) != 0 ||
+        !(member<float>(human, 0x1124) > 0.f) || !owned_locally(human)) return false;
     // Same entry and options as the native character_ragdoll action. Its own
     // checks honor immunity, actor state, and the available ragdoll pool.
     using ApplyHit = unsigned char(__cdecl*)(Object, int, int, int, int, int, int, int);
     return reinterpret_cast<ApplyHit>(address(0x9ac180))(human, duration_ms, 0, 0, 0, 0, 1, 0) != 0;
 }
-} // namespace
 
-bool can_hold_wound(Object human) noexcept {
+bool can_hold_pose(Object human) noexcept {
     if (!npc(human)) return false;
     const auto mode = member<unsigned char>(human, 0x595);
     // SR2 can retain a live slot while blending into an explicit get-up (3).
@@ -239,11 +305,11 @@ bool request_hit_ragdoll(Object human, int duration_ms) noexcept {
     return npc(human) && request_on_foot_ragdoll(human, duration_ms);
 }
 
-void allow_leg_wound_time(Object human, int duration_ms) noexcept {
+void keep_knockdown_for(Object human, int duration_ms) noexcept {
     // State 7/0x11 is the ordinary knockdown, before the get-up animation.
     // As in human_apply_hit at 0x9ac68c, extend its ordinary recovery clock.
     // SR2 separately manages emergencies, mission transitions and slot eviction.
-    if (!can_hold_wound(human) || member<unsigned char>(human, 0x591) != 7 ||
+    if (!can_hold_pose(human) || member<unsigned char>(human, 0x591) != 7 ||
         member<unsigned char>(human, 0x592) != 0x11 || member<unsigned char>(human, 0x595) != 1 ||
         member<int>(human, 0xae8) < 0)
         return;

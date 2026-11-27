@@ -23,6 +23,8 @@ struct Ragdoll {
     Bodies bodies{};
 };
 
+enum class GetupDecision : unsigned { stock, defer, complete };
+
 // Damage can arrive from several game callbacks between two physics substeps.
 inline std::uint64_t next_hit_order() noexcept {
     static std::atomic<std::uint64_t> order{};
@@ -39,10 +41,17 @@ int start_bone(const Ragdoll& doll, int shape) noexcept;
 bool dead(const Ragdoll& doll) noexcept;
 bool burning(const Ragdoll& doll) noexcept;
 bool local_player(const Ragdoll& doll) noexcept;
-bool can_hold_wound(Object human) noexcept;
+bool npc(Object human) noexcept;
+bool getting_up(Object human) noexcept;
+bool animated_on_foot(Object human) noexcept;
+// Native SR2 world coordinates, Y up. The origin is where the standing feet
+// meet the support. Forward is horizontal facing in the same world frame.
+bool place_upright(const Ragdoll& doll, Vec ground_origin, Vec forward) noexcept;
+bool can_hold_pose(Object human) noexcept;
 Object human_for_owner(std::uint32_t owner) noexcept;
+bool request_native_ragdoll(Object human, int duration_ms) noexcept;
 bool request_hit_ragdoll(Object human, int duration_ms) noexcept;
-void allow_leg_wound_time(Object human, int duration_ms) noexcept;
+void keep_knockdown_for(Object human, int duration_ms) noexcept;
 std::uint32_t request_player_ragdoll() noexcept;
 float health_fraction(const Ragdoll& doll) noexcept;
 Vec hip_position(const Ragdoll& doll) noexcept;
