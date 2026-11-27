@@ -5,23 +5,33 @@ param(
     [Parameter(ParameterSetName='Install')][string]$Data,
     [Parameter(ParameterSetName='Install')][switch]$InstallLoader,
     [Parameter(ParameterSetName='Install')][string]$LoaderArchive,
+    [Parameter(ParameterSetName='Install')][Parameter(ParameterSetName='Check')][switch]$IncludeJuiced,
+    [Parameter(ParameterSetName='Install')][string]$JuicedArchive,
     [Parameter(ParameterSetName='Install')][switch]$PreparedDataOnly,
     [Parameter(ParameterSetName='Check',Mandatory)][switch]$CheckGame,
     [Parameter(ParameterSetName='Remove',Mandatory)][switch]$Uninstall
 )
 
 $ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 $game = (Get-Item -LiteralPath $GameDir).FullName
 $receipt = Join-Path $game 'SR2Delirium.install.json'
 $scripts = Join-Path $game 'scripts'
 $allowed = @('scripts/SR2Delirium.asi','delirium_physics.dll','SR2Delirium.ini','dinput8.dll')
 
 function Digest([string]$File) { (Get-FileHash -Algorithm SHA256 -LiteralPath $File).Hash }
-if (!$Uninstall) {
-    $supported = '7D119931C7356A534F7A1B903DD6F920E417249D128438E939EDB35B0DC2F244','473FA71D11A9873165D0F56CD88AF448D0D4398120C83AC29547033E80BEE422'
-    if ($supported -notcontains (Digest (Join-Path $game 'SR2_pc.exe'))) {
-        throw 'This build requires a supported Saints Row 2 Steam executable. Check the selected game folder.'
+function Assert-JuicedInstalled {
+    & (Join-Path $PSScriptRoot 'sr2_verify_build.exe') --juiced (Join-Path $game 'DFEngine.dll')
+    if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath (Join-Path $game 'juiced.ini') -PathType Leaf)) {
+        throw 'Juiced Patch is required. Choose Install with Juiced in the Windows installer, or add -IncludeJuiced to the portable install command.'
     }
+}
+if (!$Uninstall) {
+    & (Join-Path $PSScriptRoot 'sr2_verify_build.exe') (Join-Path $game 'SR2_pc.exe')
+    if ($LASTEXITCODE -eq 1) { throw 'This executable has an unrecognized physics build. Select an original, fully updated Saints Row 2 PC 1.2 installation.' }
+    if ($LASTEXITCODE -ne 0) { throw 'Setup could not read the Saints Row 2 executable. Check the selected game folder.' }
+    if (!$IncludeJuiced -and !$JuicedArchive) { Assert-JuicedInstalled }
     if ($CheckGame) { return }
 }
 function Reject-Link([string]$File) {
@@ -106,6 +116,7 @@ function Write-Settings([string]$Target,[string]$Existing,[string]$GamePath,[str
     [IO.File]::WriteAllLines($Target,$lines,[Text.Encoding]::Unicode)
 }
 
+Reject-Link $game
 Reject-Link $receipt
 Reject-Link $scripts
 foreach ($name in $allowed) { Reject-Link (Join-Path $game $name) }
@@ -216,6 +227,10 @@ try {
     if ($missing) {
         if ($PreparedDataOnly) { throw 'The prepared GTA IV data is incomplete. Run setup again to prepare it.' }
         & (Join-Path $PSScriptRoot 'prepare-data.ps1') -GtaIV $GtaIV -OutputDir $Data
+    }
+    if ($IncludeJuiced -or $JuicedArchive) {
+        & (Join-Path $PSScriptRoot 'Install-Juiced.ps1') -GameDir $game -Stage $scratch -Archive $JuicedArchive
+        Assert-JuicedInstalled
     }
     Set-Receipt $pending $madeScripts
     $null = [IO.Directory]::CreateDirectory($scripts)

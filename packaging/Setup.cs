@@ -14,8 +14,8 @@ using System.Windows.Forms;
 [assembly: AssemblyTitle("Delirium Physics for Saints Row 2")]
 [assembly: AssemblyProduct("Delirium Physics for Saints Row 2")]
 [assembly: AssemblyDescription("Windows installer for the Saints Row 2 single-player mod")]
-[assembly: AssemblyVersion("0.5.0.0")]
-[assembly: AssemblyFileVersion("0.5.0.0")]
+[assembly: AssemblyVersion("0.6.0.0")]
+[assembly: AssemblyFileVersion("0.6.0.0")]
 
 namespace SR2Delirium.Setup
 {
@@ -23,8 +23,9 @@ namespace SR2Delirium.Setup
     {
         internal const string Receipt = "SR2Delirium.install.json";
         internal const string Done = "Installed. Start Saints Row 2 and press F10 on foot to try Delirium.";
+        internal const string JuicedDone = "Installed with Juiced. On your first Steam launch, follow Juiced's setup prompt, then launch the game again. Try F10 on foot.";
         internal const string Removed = "Removal complete. Your GTA IV character data is still available.";
-        private static readonly string[] Files = { "Manage-Mod.ps1", "prepare-data.ps1", "delirium_physics.dll", "scripts/SR2Delirium.asi" };
+        private static readonly string[] Files = { "Manage-Mod.ps1", "Install-Juiced.ps1", "sr2_verify_build.exe", "prepare-data.ps1", "delirium_physics.dll", "scripts/SR2Delirium.asi" };
 
         private static string Arguments(IEnumerable<string> args)
         {
@@ -139,16 +140,17 @@ namespace SR2Delirium.Setup
                 return new WindowsPrincipal(id).IsInRole(WindowsBuiltInRole.Administrator);
         }
 
-        private static void Apply(string folder, bool remove, string sr2, string gta, string data, Action<string> report)
+        private static void Apply(string folder, bool remove, string sr2, string gta, string data, Action<string> report, bool withJuiced)
         {
             CheckClosed(sr2);
             var args = new List<string> { "-GameDir", sr2 };
             if (remove) args.Add("-Uninstall");
             else args.AddRange(new[] { "-GtaIV", gta, "-Data", data, "-InstallLoader", "-PreparedDataOnly" });
+            if (withJuiced) args.Add("-IncludeJuiced");
             Script(folder, "Manage-Mod.ps1", args, report);
         }
 
-        internal static void Run(bool remove, string sr2Path, string gtaPath, Action<string> report)
+        internal static void Run(bool remove, string sr2Path, string gtaPath, Action<string> report, bool withJuiced = false)
         {
             string sr2 = GameFolders.Locate(sr2Path, "SR2_pc.exe");
             if (sr2 == null) throw new ArgumentException("Select the Saints Row 2 folder containing SR2_pc.exe.");
@@ -166,17 +168,19 @@ namespace SR2Delirium.Setup
                     if (gta == null) throw new ArgumentException("Select the Grand Theft Auto IV folder containing GTAIV.exe.");
                     data = GameFolders.Setting(sr2, "Data") ?? Path.Combine(Environment.GetEnvironmentVariable("LOCALAPPDATA"), @"SR2Delirium\data");
                     report("Checking the game versions and Microsoft runtime...");
-                    Script(folder, "Setup-Prepare.ps1", new List<string> { "-GameDir", sr2, "-GtaIV", gta, "-Data", data }, report);
+                    var prepare = new List<string> { "-GameDir", sr2, "-GtaIV", gta, "-Data", data };
+                    if (withJuiced) prepare.Add("-IncludeJuiced");
+                    Script(folder, "Setup-Prepare.ps1", prepare, report);
                 }
                 report(remove ? "Removing recorded mod files..." : "Installing the mod files and checking the ASI loader...");
                 string scripts = Path.Combine(sr2, "scripts");
                 if (admin || (Writable(sr2) && (!Directory.Exists(scripts) || Writable(scripts))))
-                    Apply(folder, remove, sr2, gta, data, report);
+                    Apply(folder, remove, sr2, gta, data, report, withJuiced);
                 else
                 {
                     report("Windows needs permission to update the selected game folder.");
                     var info = new ProcessStartInfo(Application.ExecutablePath,
-                        Arguments(new[] { "--apply", remove ? "remove" : "install", sr2, gta, data }));
+                        Arguments(new[] { "--apply", remove ? "remove" : (withJuiced ? "install-juiced" : "install"), sr2, gta, data }));
                     info.WorkingDirectory = Environment.SystemDirectory;
                     info.UseShellExecute = true;
                     info.Verb = "runas";
@@ -186,7 +190,7 @@ namespace SR2Delirium.Setup
                         if (worker.ExitCode != 0) throw new InvalidOperationException("The game folder could not be updated. See the error from the installer window.");
                     }
                 }
-                report(remove ? Removed : Done);
+                report(remove ? Removed : (withJuiced ? JuicedDone : Done));
             }
             finally { Clean(folder); }
         }
@@ -199,18 +203,19 @@ namespace SR2Delirium.Setup
             try
             {
                 if (args.Length == 0) { Application.Run(new SetupWindow()); return 0; }
-                if (args.Length == 5 && args[0] == "--apply" && (args[1] == "remove" || args[1] == "install") && Elevated())
+                if (args.Length == 5 && args[0] == "--apply" && (args[1] == "remove" || args[1] == "install" || args[1] == "install-juiced") && Elevated())
                 {
                     string sr2 = GameFolders.Locate(args[2], "SR2_pc.exe");
                     if (sr2 == null) throw new ArgumentException("The selected Saints Row 2 executable was not found.");
                     string folder = Extract(true);
-                    try { Apply(folder, args[1] == "remove", sr2, args[3], args[4], delegate { }); }
+                    try { Apply(folder, args[1] == "remove", sr2, args[3], args[4], delegate { }, args[1] == "install-juiced"); }
                     finally { Clean(folder); }
                     return 0;
                 }
-                if (args.Length == 3 && args[0] == "--install") { Run(false, args[1], args[2], Console.WriteLine); return 0; }
+                if (args.Length == 3 && (args[0] == "--install" || args[0] == "--install-with-juiced"))
+                { Run(false, args[1], args[2], Console.WriteLine, args[0] == "--install-with-juiced"); return 0; }
                 if (args.Length == 2 && args[0] == "--remove") { Run(true, args[1], "", Console.WriteLine); return 0; }
-                throw new ArgumentException("Open the installer directly, or use --install <SR2 folder> <GTA IV folder> or --remove <SR2 folder>.");
+                throw new ArgumentException("Open the installer, use --install or --install-with-juiced followed by both game folders, or use --remove followed by the SR2 folder.");
             }
             catch (Exception ex)
             {

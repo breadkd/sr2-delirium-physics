@@ -64,11 +64,12 @@ Check-Win32 $Asi (@('InitializeASI','delirium_physics.dll','nm_agent_hold_wound'
 Check-Win32 $dll (@('nm_world_step_agents','nm_rig_pose','nm_unlock','nm_agent_get_capsule_transforms','nm_agent_hold_wound','nm_agent_set_wound_palms','nm_agent_set_wound_target','nm_agent_wound_state') + $doorApi + $riseApi + $aimApi)
 $binary = [ordered]@{}
 Add-File $binary 'scripts/SR2Delirium.asi' $Asi
+Add-File $binary 'sr2_verify_build.exe' (Join-Path (Split-Path -Parent $Asi) 'sr2_verify_build.exe')
 Add-File $binary 'delirium_physics.dll' $dll
 Add-File $binary 'Delirium-Notices.zip' (Join-Path $SdkDir 'Delirium-Notices.zip')
 Add-File $binary 'prepare-data.ps1' (Join-Path $project 'engine/prepare-data.ps1')
 Add-File $binary 'LICENSE' (Join-Path $project 'LICENSE')
-foreach ($name in 'LICENSE-Delirium','ThirdParty.md','Manage-Mod.ps1','Install.md') {
+foreach ($name in 'LICENSE-Delirium','ThirdParty.md','Manage-Mod.ps1','Install-Juiced.ps1','Install.md') {
     Add-File $binary $name (Join-Path $PSScriptRoot $name)
 }
 $source = [ordered]@{}
