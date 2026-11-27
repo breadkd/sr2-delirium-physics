@@ -17,12 +17,12 @@ set_target_properties(DeliriumSDK PROPERTIES
     IMPORTED_LOCATION "${DELIRIUM_SDK_DIR}/bin/delirium_physics.dll"
     INTERFACE_INCLUDE_DIRECTORIES "${DELIRIUM_SDK_DIR}/include")
 
-add_library(sr2_delirium_engine STATIC delirium_world.cpp)
+add_library(sr2_delirium_engine STATIC delirium_world.cpp rise_control.cpp)
 target_compile_features(sr2_delirium_engine PUBLIC cxx_std_20)
 target_include_directories(sr2_delirium_engine PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(sr2_delirium_engine PUBLIC DeliriumSDK)
 
-add_executable(verify_delirium verify_engine.cpp verify_rest.cpp verify_fall.cpp verify_vehicle.cpp verify_wound.cpp ../pose/rig.cpp)
+add_executable(verify_delirium verify_engine.cpp verify_rest.cpp verify_fall.cpp verify_vehicle.cpp verify_wound.cpp verify_recoil.cpp verify_door.cpp verify_rise.cpp ../pose/rig.cpp)
 target_include_directories(verify_delirium PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../pose")
 target_link_libraries(verify_delirium PRIVATE sr2_delirium_engine)
 add_custom_command(TARGET verify_delirium POST_BUILD
