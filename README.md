@@ -4,12 +4,12 @@ Delirium Physics brings active ragdolls to the Windows PC version of Saints Row 
 
 ## Install on Windows
 
-You need Windows 10 or 11, a supported Steam copy of Saints Row 2 and your own PC installation of **Grand Theft Auto IV**, version **1.2.0.59** or **1.0.8.0**. The first installation needs internet access to download Delirium's character-data exporter (about 159 MiB).
+**Juiced Patch is required.** You need Windows 10 or 11, Saints Row 2 for PC with the final 1.2 physics build, and your own PC installation of **Grand Theft Auto IV**, version **1.2.0.59** or **1.0.8.0**. Setup can install Juiced for you. The first installation downloads Delirium's character-data exporter (about 159 MiB).
 
 1. Close Saints Row 2, download **SR2Delirium-Setup.exe**, and open it. [Download the Windows installer](https://github.com/breadkd/sr2-delirium-physics/releases/latest/download/SR2Delirium-Setup.exe)
-2. Check the two game folders. Setup looks in your Steam libraries. If a field is empty or points to the wrong copy, click **Browse** and select `SR2_pc.exe` or `GTAIV.exe`.
-3. Click **Install** and wait for **Installed**. Setup handles the x86 Visual C++ runtime, ASI loader and GTA IV data. Windows may ask for permission to install a prerequisite or write to your game folder.
-4. Launch Saints Row 2, load a single-player save and press **F10** on foot to try balancing your character.
+2. Check the two game folders. Setup searches Steam libraries and registered GOG installations. For a disc installation, a custom folder or a second copy, click **Browse** and select your own `SR2_pc.exe` or `GTAIV.exe`.
+3. Choose **Install with Juiced** to get the official Juiced Patch 9.3.2 (39 MiB) and Delirium together. If you already have Juiced, choose **Use installed Juiced** or **Update / repair**. Setup checks for the patch and handles the x86 Visual C++ runtime, ASI loader and GTA IV data.
+4. Launch Saints Row 2. If Juiced offers its first-run update on an original Steam installation, follow that prompt, then launch the game again through Steam. Load a single-player save and press **F10** on foot to try balancing your character.
 
 To update an installer-managed copy, open the latest installer and click **Update / repair**. To uninstall, close the game, open setup and click **Remove**. Your existing ASI loader, edited settings and private GTA IV exports are preserved. The portable ZIP is also available. [Full installation and removal guide](packaging/Install.md)
 
@@ -41,12 +41,9 @@ To change the binding, edit `RagdollKey` under `[Delirium]` in the game's `SR2De
 
 ## Compatibility
 
-The current build targets the Windows executable used with Saints Row 2: Juiced 9.3.2. The two listed executable files have identical game code and data. They differ only in the Windows large-address-aware flag and the executable checksum. The loader checks the executable's SHA-256 and the live physics and pose call sites before activating.
+Setup recognizes the original Steam build 1076239 and compatible PC 1.2 executables by their game code. The mod also checks the physics and character-pose routines at startup. GOG and updated DVD copies can be selected in setup. Delirium gameplay testing to date covers Steam. The German low-violence executable and older game versions are outside the supported builds. [Juiced's PC compatibility notes](https://github.com/kobraworksmodding/Saints-Row-2-Juiced-Patch/wiki/FAQ)
 
-```text
-Large-address-aware     7D119931C7356A534F7A1B903DD6F920E417249D128438E939EDB35B0DC2F244
-Original header flags   473FA71D11A9873165D0F56CD88AF448D0D4398120C83AC29547033E80BEE422
-```
+Delirium activates only when Juiced is loaded. On original Steam installations it also waits for Juiced's first-run update. Setup downloads the patch directly from Kobraworks and checks its SHA-256. Removing Delirium keeps Juiced available for your other mods. [Official Juiced Patch 9.3.2 release](https://github.com/kobraworksmodding/Saints-Row-2-Juiced-Patch/releases/tag/v9.3.2)
 
 Each player needs their own copy of GTA IV for PC. Delirium supports versions 1.2.0.59 and 1.0.8.0. The installer prepares the solver inputs from the player's installation. The integration was developed against Delirium 0.9.3, revision `23aea85bc761c11b6d3798725ef42364e31ffeb4`. [Delirium upstream and requirements](https://github.com/PVCPC/delirium-physics/tree/23aea85bc761c11b6d3798725ef42364e31ffeb4)
 
