@@ -43,7 +43,9 @@ function(sr2_add_asi target ragdoll_adapter)
     )
 endfunction()
 
-if(CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
-    add_executable(sr2_verify_build verify_build.cpp)
-    target_link_libraries(sr2_verify_build PRIVATE sr2_game_build)
-endif()
+# Setup needs this check before it can install the x86 VC++ runtime.
+add_executable(sr2_verify_build verify_build.cpp game_build.cpp)
+target_compile_features(sr2_verify_build PRIVATE cxx_std_17)
+target_link_libraries(sr2_verify_build PRIVATE crypt32)
+set_target_properties(sr2_verify_build PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+set_property(TARGET sr2_verify_build PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")

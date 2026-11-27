@@ -1,11 +1,6 @@
 # Saints Row 2 native host
 
-The host accepts two 32-bit executable files from the tested Steam build 1076239. Their game code and data are identical. Four bytes in the PE header differ between them. The loader checks the complete file's SHA-256 and verifies its affected call sites in memory at startup.
-
-| PE large-address flag | Executable SHA-256 |
-| --- | --- |
-| Enabled | `7D119931C7356A534F7A1B903DD6F920E417249D128438E939EDB35B0DC2F244` |
-| Disabled | `473FA71D11A9873165D0F56CD88AF448D0D4398120C83AC29547033E80BEE422` |
+Setup recognizes the original Steam depot so it can install Juiced. At runtime the host requires the loaded Juiced version of DFEngine, waits for Juiced's first-run Steam conversion, and checks the final PC build's PE layout, CodeView identifier and 64 KiB of physics, skeleton, recovery and vehicle code. It checks its affected routines in memory before enabling them.
 
 ## Check the executable
 

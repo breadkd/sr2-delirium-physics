@@ -42,15 +42,25 @@ void host_log(const char* message) noexcept {
 }
 
 void initialize_for_image(HMODULE game_image, const wchar_t* exe_path) noexcept {
+    const HMODULE patch = GetModuleHandleW(L"DFEngine.dll");
+    std::array<wchar_t, 32768> patch_path{};
+    const DWORD size = patch ? GetModuleFileNameW(patch, patch_path.data(), static_cast<DWORD>(patch_path.size())) : 0;
+    if (!size || size >= patch_path.size() || !GetProcAddress(patch, "CreateDFEngine") || !is_juiced_patch(patch_path.data())) {
+        host_log("Juiced Patch is required. Choose Install with Juiced in setup. Delirium is inactive.");
+        return;
+    }
     switch (check_game_build(exe_path)) {
+    case BuildCheck::original_steam:
+        host_log("Waiting for Juiced's first-run Steam update. Finish its setup and launch the game again. Delirium is inactive.");
+        return;
     case BuildCheck::unreadable:
         host_log("Unable to read the game executable. Ragdoll adapter initialization skipped.");
         return;
     case BuildCheck::different:
-        host_log("Unsupported executable checksum. Ragdoll adapter initialization skipped.");
+        host_log("Unsupported Saints Row 2 executable or physics layout. Ragdoll adapter initialization skipped.");
         return;
     case BuildCheck::supported:
-        host_log("Recognized the Saints Row 2 executable. Starting the ragdoll adapter.");
+        host_log("Recognized the loaded Juiced Patch and Saints Row 2 executable. Starting the ragdoll adapter.");
         break;
     }
     if (start_ragdolls(game_image)) {
