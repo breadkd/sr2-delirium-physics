@@ -13,7 +13,7 @@ To upgrade an installer-managed copy, open the new EXE and choose **Update / rep
 
 Extract the binary ZIP to its own folder and open PowerShell there. Close Saints Row 2 before installing or removing the mod.
 
-To update an installer-managed copy, run `Manage-Mod.ps1` from the new ZIP with the same game directory. For a manual update, replace both `scripts\SR2Delirium.asi` and `delirium_physics.dll` together. The on-foot player collision uses a function in the bundled physics DLL.
+To update an installer-managed copy, run `Manage-Mod.ps1` from the new ZIP with the same game directory. For a manual update, replace both `scripts\SR2Delirium.asi` and `delirium_physics.dll` from the same ZIP. The door grip and wound reactions use functions in the matching physics DLL.
 
 The Windows x86 build uses Microsoft's Visual C++ v14 runtime. Install the current **x86** redistributable if Windows reports a missing `MSVCP140` or `VCRUNTIME140` DLL. [Microsoft's supported Visual C++ downloads](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist)
 
