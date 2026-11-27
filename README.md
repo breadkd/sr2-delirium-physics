@@ -5,7 +5,7 @@ Delirium Physics brings active ragdolls to the Windows PC version of Saints Row 
 ## Install v0.6.0 on Windows
 
 > [!WARNING]
-> Microsoft Defender is likely to block `SR2Delirium-Setup.exe` for v0.6.0. During testing, Defender quarantined both the GitHub download and the local build as `Trojan:Script/Wacatac.H!ml`. Other antivirus products may also flag it. Wait to run the installer until the detection is resolved, and leave any flagged copy in quarantine.
+> Microsoft Defender is likely to block `SR2Delirium-Setup.exe` for v0.6.0. During testing, Defender quarantined both the GitHub download and the local build as `Trojan:Script/Wacatac.H!ml`. Other antivirus products may also flag it.
 
 **Juiced Patch is required.** You need Windows 10 or 11, Saints Row 2 for PC with the final 1.2 physics build, and your own PC installation of **Grand Theft Auto IV**, version **1.2.0.59** or **1.0.8.0**. Setup can install Juiced for you. The first installation downloads Delirium's character-data exporter (about 159 MiB).
 
