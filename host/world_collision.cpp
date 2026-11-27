@@ -29,6 +29,9 @@ using Quat = std::array<float, 4>;
 using Wall = std::array<float, 10>;
 using MovingBox = std::array<float, 13>;
 using Bytes = const std::byte *;
+// Retail object type 0xA is an ejected shell casing. SR2 simulates the brass
+// itself. It is too small to carry a character or trigger a whole-body hit.
+constexpr unsigned brass_object_type = 0xAu;
 
 Vec sdk_space(Vec v) {
     return {v[0], v[2], v[1]};
@@ -464,6 +467,14 @@ Bytes dynamic_body(HMODULE game, Bytes object, unsigned type) {
     return motion && motion < 7 ? body : nullptr;
 }
 
+bool small_loose_item(unsigned type, Vec half, Vec velocity, Vec angular) {
+    // A resting mesh item a few centimetres long cannot support the ragdoll.
+    // Sending it as a kinematic platform can give it a whole-body hit reaction.
+    const float radius = player_contact::length(half);
+    return type == 2 && radius < .075f &&
+           player_contact::length(velocity) + radius * player_contact::length(angular) < .5f;
+}
+
 std::vector<Platform> moving_platforms(HMODULE game, std::span<const CollisionFocus> actors) {
     std::vector<Platform> platforms;
     if (actors.empty())
@@ -477,7 +488,7 @@ std::vector<Platform> moving_platforms(HMODULE game, std::span<const CollisionFo
             continue;
         const auto owner = field<std::uint32_t>(object, 0x44);
         const auto type = field<unsigned>(object, 0x4c);
-        if ((owner & 0xfffu) != slot || type == 1)
+        if ((owner & 0xfffu) != slot || type == 1 || type == brass_object_type)
             continue;
         if (!near_any_actor(field<Vec>(object, 0x14), actors, 30.0f))
             continue;
@@ -509,6 +520,8 @@ std::vector<Platform> moving_platforms(HMODULE game, std::span<const CollisionFo
             continue;
         const Vec p = sdk_space(center);
         const Vec velocity = sdk_space(add(linear, cross(angular, sub(center, com))));
+        if (small_loose_item(type, half, velocity, angular))
+            continue;
         const auto q = quaternion(sdk_space(x), sdk_space(z), sdk_space(y));
         platforms.push_back({owner,
                              {p[0], p[1], p[2], q[0], q[1], q[2], q[3], half[0], half[1], half[2],
@@ -566,7 +579,7 @@ struct Sampler {
             const auto type = object ? field<unsigned>(object, 0x4c) : 0;
             // Dynamic and keyframed bodies stay out of every static patch,
             // including ones whose bounds could not be submitted this tick.
-            if (type == 1 || type == 5 || (object && dynamic_body(game, object, type)) ||
+            if (type == 1 || type == 5 || type == brass_object_type || (object && dynamic_body(game, object, type)) ||
                 (static_floor_only && hit.normal[1] < 0.45f)) {
                 ++counts.excluded;
                 continue;
@@ -1020,6 +1033,16 @@ struct WorldCollision::State {
 
 WorldCollision::WorldCollision() noexcept = default;
 WorldCollision::~WorldCollision() = default;
+int WorldCollision::active_box_for_vehicle(std::uint32_t vehicle) const noexcept {
+    if (!state_ || !vehicle)
+        return -1;
+    const auto &boxes = state_->box_slots;
+    const auto found = std::find_if(boxes.begin(), boxes.end(), [vehicle](const BoxSlot &slot) {
+        return slot.present && slot.last.owner == vehicle && (slot.last.kind & ~NM_HIT_PLAYER) == NM_HIT_CAR;
+    });
+    return found == boxes.end() ? -1 : static_cast<int>(found - boxes.begin());
+}
+
 std::uint32_t WorldCollision::vehicle_for_box(int index, float *speed) const noexcept {
     if (speed)
         *speed = 0;
