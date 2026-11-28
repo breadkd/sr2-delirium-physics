@@ -121,10 +121,26 @@ struct Platform {
     std::int32_t kind;
 };
 
+bool matches_vehicle_launch(const Platform &platform, Vec position, Vec velocity, float speed_limit) {
+    if (platform.kind != NM_HIT_CAR)
+        return false;
+    const auto &b = platform.geometry;
+    const Vec car_velocity{b[10], b[11], b[12]};
+    const float speed = player_contact::length(car_velocity);
+    if (speed <= speed_limit || dot(velocity, car_velocity) < .5f * speed * player_contact::length(velocity))
+        return false;
+    const auto local = player_contact::unturn(player_contact::basis(b.data() + 3), sub(position, {b[0], b[1], b[2]}));
+    // Allow for the pedestrian's radius and separation during the native tick.
+    constexpr float clearance = .75f;
+    return std::abs(local[0]) <= b[7] + clearance && std::abs(local[1]) <= b[8] + clearance &&
+           std::abs(local[2]) <= b[9] + clearance;
+}
+
 struct BoxSlot {
     Platform last{};
     float absent_seconds = 0;
     bool present = false;
+    Vec approach{}; // Observed chassis movement before a possible abrupt stop.
 };
 
 // The SDK retains a contact's box index for eight 60 Hz ticks. Removing or
@@ -141,7 +157,17 @@ void assign_boxes(std::vector<BoxSlot> &slots, std::span<const Platform> platfor
                                  [&](const BoxSlot &s) { return s.last.owner == platform.owner; });
         if (slot == slots.end())
             continue;
-        *slot = {platform, 0, true};
+        Vec approach{};
+        if (platform.kind == NM_HIT_CAR && elapsed > .001f && slot->absent_seconds <= elapsed) {
+            const auto &a = slot->last.geometry;
+            const auto &b = platform.geometry;
+            const Vec prior{a[10], a[11], a[12]};
+            const auto move = sub({b[0], b[1], b[2]}, {a[0], a[1], a[2]});
+            const float speed = player_contact::length(prior);
+            if (speed > .45f && dot(move, prior) > 0.f && player_contact::length(move) <= .10f + 1.5f * speed * elapsed)
+                approach = mul(move, 1.f / elapsed);
+        }
+        *slot = {platform, 0, true, approach};
     }
     for (auto &slot : slots) {
         if (slot.absent_seconds > 1.0f)
@@ -477,10 +503,16 @@ bool small_loose_item(unsigned type, Vec half, Vec velocity, Vec angular) {
 
 std::vector<Platform> moving_platforms(HMODULE game, std::span<const CollisionFocus> actors) {
     std::vector<Platform> platforms;
-    if (actors.empty())
+    const auto player = field<Bytes>(at(game, 0x21703d4), 0);
+    const auto player_vehicle = player ? field<std::uint32_t>(player, 0xd74) : 0;
+    if (actors.empty() && !player_vehicle)
         return platforms;
     const auto objects = at(game, 0x2149c64);
-    for (unsigned slot = 0; slot < 4096; ++slot) {
+    // The player's car can come to a stop in the same tick that its first
+    // victim ragdolls. Sample it before there is a character to focus on.
+    const unsigned first = actors.empty() ? player_vehicle & 0xfffu : 0;
+    const unsigned last = actors.empty() ? first + 1 : 4096;
+    for (unsigned slot = first; slot < last; ++slot) {
         const auto object = field<Bytes>(objects, slot * 16);
         // vehicles_update (0xAE3CD4) skips native objects with any of these
         // transition/deactivation flags set before it reads the physics vehicle.
@@ -490,20 +522,14 @@ std::vector<Platform> moving_platforms(HMODULE game, std::span<const CollisionFo
         const auto type = field<unsigned>(object, 0x4c);
         if ((owner & 0xfffu) != slot || type == 1 || type == brass_object_type)
             continue;
-        if (!near_any_actor(field<Vec>(object, 0x14), actors, 30.0f))
+        if (owner != player_vehicle && !near_any_actor(field<Vec>(object, 0x14), actors, 30.0f))
             continue;
         const auto body = dynamic_body(game, object, type);
         if (!body)
             continue;
-        const auto shape = field<Bytes>(body, 0x10);
-        if (!shape)
+        Vec lo{}, hi{};
+        if (!body_local_bounds(body, lo, hi))
             continue;
-        using GetBounds = void(__thiscall *)(Bytes, const float *, float, float *);
-        const auto get_bounds = field<GetBounds>(field<Bytes>(shape, 0), 0x1c);
-        alignas(16) constexpr float identity[16]{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0};
-        alignas(16) std::array<float, 8> bounds{};
-        get_bounds(shape, identity, 0.0f, bounds.data());
-        const Vec lo{bounds[0], bounds[1], bounds[2]}, hi{bounds[4], bounds[5], bounds[6]};
         const auto half = sdk_space(mul(sub(hi, lo), 0.5f));
         if (!finite(half) || *std::min_element(half.begin(), half.end()) <= 0 ||
             *std::max_element(half.begin(), half.end()) > 25)
@@ -536,11 +562,13 @@ struct CastCounts {
     unsigned rays = 0, raw = 0, excluded = 0, invalid = 0, back = 0, off_ray = 0, selected = 0;
 };
 
+enum class StaticSurface { any, floor, wall };
+
 struct Sampler {
     HMODULE game;
     const std::set<std::uint32_t> &excluded;
     CastCounts &counts;
-    bool static_floor_only = false;
+    StaticSurface surface = StaticSurface::any;
 
     std::optional<Hit> operator()(Vec from, Vec to) const {
         Query query{};
@@ -568,7 +596,8 @@ struct Sampler {
         counts.raw += hits.count;
         std::optional<Hit> nearest;
         const Vec ray = sub(to, from);
-        const float minimum_projection = static_floor_only ? 0.015f : 0.45f * std::sqrt(dot(ray, ray));
+        const float minimum_projection = surface == StaticSurface::any ? 0.45f * player_contact::length(ray) :
+                                         surface == StaticSurface::wall ? 0.0001f : 0.015f;
         for (int i = 0; i < hits.count; ++i) {
             const Hit &hit = hits.data[i];
             if (excluded.contains(hit.owner)) {
@@ -580,7 +609,8 @@ struct Sampler {
             // Dynamic and keyframed bodies stay out of every static patch,
             // including ones whose bounds could not be submitted this tick.
             if (type == 1 || type == 5 || type == brass_object_type || (object && dynamic_body(game, object, type)) ||
-                (static_floor_only && hit.normal[1] < 0.45f)) {
+                (surface == StaticSurface::floor && hit.normal[1] < 0.45f) ||
+                (surface == StaticSurface::wall && std::abs(hit.normal[1]) >= 0.45f)) {
                 ++counts.excluded;
                 continue;
             }
@@ -728,12 +758,10 @@ Vec terrain_anchor(Vec position) {
     return position;
 }
 
-// Havok returns the same city triangle from either side, with the normal
-// facing the ray. Delirium treats each supplied winding as a separate contact.
-// Before tessellation, choose the side facing the actual ragdoll. Confirm a
-// matching reverse hit before suppressing any real, independently sided face.
-template <class Cast> std::optional<Hit> vertical_hit(Cast &cast, Vec from, Vec to, Vec focus) {
-    const Vec direction = to[1] > from[1] ? Vec{0, 1, 0} : Vec{0, -1, 0};
+// Havok can return the same city triangle from either side. Choose the side
+// facing the ragdoll before building the mesh or placing a wall slab.
+template <class Cast> std::optional<Hit> facing_hit(Cast &cast, Vec from, Vec to, Vec focus, bool vertical) {
+    const Vec direction = normalize(sub(to, from));
     for (int layer = 0; layer < 8 && dot(sub(to, from), direction) > 0.001f; ++layer) {
         const auto hit = cast(from, to);
         if (!hit)
@@ -742,15 +770,15 @@ template <class Cast> std::optional<Hit> vertical_hit(Cast &cast, Vec from, Vec 
         // At the surface itself, prefer support under the ragdoll. Six mm
         // accommodates a resting body and native floating-point roundoff.
         const float side = dot(sub(focus, hit->position), n);
-        if (side >= (n[1] > 0 ? -0.006f : 0.006f))
+        const float tolerance = vertical ? (n[1] > 0 ? -0.006f : 0.006f) : 0.f;
+        if (side >= tolerance)
             return hit;
         const Vec probe = mul(n, 0.018f);
         const auto reverse = cast(sub(hit->position, probe), add(hit->position, probe));
         if (!reverse || reverse->owner != hit->owner || dot(n, reverse->normal) > -0.995f ||
             dot(sub(reverse->position, hit->position), sub(reverse->position, hit->position)) > 1.e-6f)
             return hit;
-        // An overhead sheet can mask a lower floor, or the back of the road
-        // can mask a real overhead ceiling. Continue along the original ray.
+        // A back face can mask another surface farther along the ray.
         from = add(hit->position, mul(direction, 0.003f));
     }
     return {};
@@ -759,7 +787,7 @@ template <class Cast> std::optional<Hit> vertical_hit(Cast &cast, Vec from, Vec 
 template <class Cast> Patch build_patch(Vec origin, Vec focus, Cast &cast) {
     Patch result{};
     result.origin = origin;
-    const auto vertical = [&](Vec from, Vec to) { return vertical_hit(cast, from, to, focus); };
+    const auto vertical = [&](Vec from, Vec to) { return facing_hit(cast, from, to, focus, true); };
     // The quantized pelvis of a resting body can sit below its road. Sample
     // a support band from above, then sample the world below it separately so
     // upper and lower floors both survive. A 2.1 m radius covers spread limbs.
@@ -779,9 +807,14 @@ template <class Cast> Patch build_patch(Vec origin, Vec focus, Cast &cast) {
     }
     floor_band(-0.38f, 30.0f);
     sample_face(result, vertical, {1, 0, 0}, {0, 0, 1}, {0, 1, 0}, 2.5f, focus[1] - origin[1]);
+    const auto lateral = [&](Vec from, Vec to) {
+        // Start behind the grid point so a wall between the pelvis and its
+        // rounded anchor is still sampled from the room side.
+        return facing_hit(cast, sub(from, mul(normalize(sub(to, from)), 0.7f)), to, focus, false);
+    };
     for (float sign : {-1.0f, 1.0f}) {
-        sample_face(result, cast, {0, 0, 1}, {0, 1, 0}, {sign, 0, 0}, 2.5f);
-        sample_face(result, cast, {1, 0, 0}, {0, 1, 0}, {0, 0, sign}, 2.5f);
+        sample_face(result, lateral, {0, 0, 1}, {0, 1, 0}, {sign, 0, 0}, 2.5f);
+        sample_face(result, lateral, {1, 0, 0}, {0, 1, 0}, {0, 0, sign}, 2.5f);
     }
     return result;
 }
@@ -952,15 +985,229 @@ bool confirmed_floor_crossing(Cast &cast, Vec previous, Vec proposed, float &sur
     return true;
 }
 
+template <class Cast>
+bool confirmed_wall_crossing(Cast &cast, Vec previous, Vec proposed, Vec &normal, Vec &correction) {
+    const auto travel = sub(proposed, previous);
+    if (!finite(previous) || !finite(proposed) || std::hypot(travel[0], travel[2]) < 0.0001f)
+        return false;
+    const auto hit = cast(sub(previous, mul(normalize(travel), 0.025f)), proposed);
+    if (!hit || std::abs(hit->normal[1]) >= 0.45f)
+        return false;
+    const auto face = normalize(hit->normal);
+    const float before = dot(sub(previous, hit->position), face);
+    const float after = dot(sub(proposed, hit->position), face);
+    if (before < -0.006f || after >= 0.f)
+        return false;
+    normal = face;
+    // Stop at the first face along the path. Applying only the normal offset
+    // to the endpoint could leave the pelvis beyond a second wall at a corner.
+    correction = sub(add(hit->position, mul(face, 0.08f)), proposed);
+    return true;
+}
+
+// Distance along the wall normal to the near face of the actual chassis
+// bounds. Intersect at the body, so an angled bumper corner can't pin a
+// pedestrian across the width of the car.
+std::optional<float> chassis_gap(const MovingBox &box, const player_contact::Basis &axes,
+                                 Vec wall, Vec normal) noexcept {
+    const auto start = player_contact::unturn(axes, sub(wall, {box[0], box[1], box[2]}));
+    const auto direction = player_contact::unturn(axes, normal);
+    float entry = 0.f, exit = .8f;
+    for (int axis = 0; axis < 3; ++axis) {
+        const float half = box[7 + axis] + .035f;
+        if (std::abs(direction[axis]) < .0001f) {
+            if (std::abs(start[axis]) > half) return {};
+            continue;
+        }
+        float first = (-half - start[axis]) / direction[axis];
+        float last = (half - start[axis]) / direction[axis];
+        if (first > last) std::swap(first, last);
+        entry = std::max(entry, first);
+        exit = std::min(exit, last);
+        if (entry > exit) return {};
+    }
+    return entry;
+}
+
+VehicleWallPress keep_vehicle_press(const Platform &car, int box, Vec hips, Vec chest,
+                                    const VehicleWallPress &previous) noexcept {
+    const auto &bounds = car.geometry;
+    const Vec velocity{bounds[10], bounds[11], bounds[12]};
+    const auto axes = player_contact::basis(bounds.data() + 3);
+    const auto &normal = previous.normal;
+    const float opening_speed = dot(velocity, normal);
+    const bool reversing = opening_speed > 2.85f || (previous.withdrawing && opening_speed >= -.35f);
+    for (const Vec body : {hips, chest}) {
+        const auto offset = sub(body, previous.wall);
+        const float side = dot(offset, normal);
+        if (side < -.22f || side > .70f || std::abs(dot(offset, cross(normal, {0, 0, 1}))) > .64f ||
+            std::abs(offset[2]) > 1.06f)
+            continue;
+        // Keep the contacted face while the bumper still covers the victim.
+        // Fresh casts from a twisting torso can switch faces on a polygon seam.
+        auto projected = sub(body, mul(normal, side));
+        projected[2] = previous.wall[2];
+        const auto gap = chassis_gap(bounds, axes, projected, normal);
+        if (!gap || *gap > .73f || side > std::max(.52f, *gap + .23f)) continue;
+        const bool withdrawing = reversing || (opening_speed > .70f && *gap > .53f);
+        const float pressure = withdrawing ? 0.f : std::clamp((.60f - *gap) / .35f - opening_speed * .025f, .12f, 1.f);
+        VehicleWallPress result{car.owner, box, previous.wall, normal, pressure};
+        result.withdrawing = withdrawing;
+        return result;
+    }
+    return {};
+}
+
+template <class Cast>
+VehicleWallPress detect_vehicle_press(const Platform &car, int box, Vec hips, Vec chest,
+                                       const VehicleWallPress &previous, Cast &cast, Vec approach = {}) noexcept {
+    if ((car.kind & ~NM_HIT_PLAYER) != NM_HIT_CAR) return {};
+    const auto &bounds = car.geometry;
+    const Vec center{bounds[0], bounds[1], bounds[2]}, velocity{bounds[10], bounds[11], bounds[12]};
+    if (car.owner == previous.vehicle) return keep_vehicle_press(car, box, hips, chest, previous);
+    if (player_contact::length(velocity) + player_contact::length(car.spin) <= .45f &&
+        player_contact::length(approach) <= .45f)
+        return {};
+    const auto axes = player_contact::basis(bounds.data() + 3);
+    // A low bumper can apply load below the hips while the chest folds over it.
+    for (const Vec body : {hips, chest, add(hips, {0, 0, -.22f})}) {
+        const auto local = player_contact::unturn(axes, sub(body, center));
+        if (std::abs(local[0]) > bounds[7] + .55f || std::abs(local[1]) > bounds[8] + .55f ||
+            std::abs(local[2]) > bounds[9] + .30f)
+            continue;
+        Vec toward = sub(body, center);
+        toward[2] = 0.f;
+        toward = normalize(toward);
+        if (toward == Vec{}) continue;
+        const auto hit = cast(sdk_space(add(body, mul(toward, -.24f))), sdk_space(add(body, mul(toward, .68f))));
+        if (!hit) continue;
+        const auto normal = normalize(sdk_space(hit->normal));
+        const auto wall = sdk_space(hit->position);
+        if (std::abs(normal[2]) > .36f || dot(toward, normal) > -.55f ||
+            dot(sub(center, wall), normal) < .3f)
+            continue;
+        const float side = dot(sub(body, wall), normal);
+        if (side < -.14f || side > .55f) continue;
+        const auto gap = chassis_gap(bounds, axes, wall, normal);
+        if (!gap || side > *gap + .18f)
+            continue;
+        const auto at = add(wall, mul(normal, *gap));
+        const float closing = -dot(add(velocity, cross(car.spin, sub(at, center))), normal);
+        const float arriving = std::max(closing, -dot(approach, normal));
+        const float advance = std::clamp(closing / 60.f, 0.f, .19f);
+        if (closing < -.25f || arriving < .45f || *gap > .50f + advance || *gap - side > .28f + advance)
+            continue;
+        const float pressure = std::clamp((.54f - *gap) / .34f + std::max(closing, 0.f) * .045f, .12f, 1.f);
+        return {car.owner, box, wall, normal, pressure};
+    }
+    return {};
+}
+
+std::optional<Vec> chassis_surface(Bytes body, Vec above, Vec below) {
+    const auto shape = body ? field<Bytes>(body, 0x10) : nullptr;
+    if (!shape) return {};
+    const auto origin = field<Vec>(body, 0x110);
+    const player_contact::Basis axes{field<Vec>(body, 0xe0), field<Vec>(body, 0xf0), field<Vec>(body, 0x100)};
+    const auto start = player_contact::unturn(axes, sub(sdk_space(above), origin));
+    const auto end = player_contact::unturn(axes, sub(sdk_space(below), origin));
+    // The native world query omits the driven vehicle in this situation.
+    // Cast directly against its Havok shape in the rigid body's local frame.
+    struct alignas(16) RayInput {
+        std::array<float, 4> from, to;
+        std::array<std::uint32_t, 8> filters{};
+    };
+    struct alignas(16) RayOutput {
+        std::array<float, 4> normal{};
+        float fraction = 1.f;
+        std::array<std::uint32_t, 3> padding{};
+        std::array<std::uint32_t, 8> keys;
+        int key_depth = 0;
+    };
+    static_assert(offsetof(RayOutput, fraction) == 0x10 && offsetof(RayOutput, key_depth) == 0x40);
+    const RayInput ray{{start[0], start[1], start[2], 0}, {end[0], end[1], end[2], 0}};
+    RayOutput result{};
+    result.keys.fill(0xffffffffu);
+    // hkBool returns through the first stack argument in the retail Win32 ABI.
+    using Cast = void(__thiscall *)(Bytes, unsigned char*, const RayInput*, RayOutput*);
+    const auto cast = field<Cast>(field<Bytes>(shape, 0), 0x20);
+    unsigned char hit{};
+    cast(shape, &hit, &ray, &result);
+    if (!hit || !(result.fraction >= 0.f && result.fraction < 1.f)) return {};
+    const auto normal = player_contact::turn(axes, {result.normal[0], result.normal[1], result.normal[2]});
+    if (normal[1] < .38f || !finite(normal)) return {};
+    return add(above, mul(sub(below, above), result.fraction));
+}
+
+void sample_press_hood(VehicleWallPress &press, const Platform &car, Vec hips, HMODULE game) {
+    const auto &bounds = car.geometry;
+    const auto axes = player_contact::basis(bounds.data() + 3);
+    const Vec across = normalize(cross(press.normal, {0, 0, 1}));
+    const float side = dot(sub(hips, press.wall), press.normal);
+    auto center = sub(hips, mul(press.normal, side));
+    center[2] = press.wall[2];
+    const auto vehicle = object_for(game, car.owner);
+    const auto body = vehicle ? dynamic_body(game, vehicle, 5) : nullptr;
+    for (int i = 0; i < 2; ++i) {
+        auto start = add(center, mul(across, i == 0 ? -.24f : .24f));
+        const auto gap = chassis_gap(bounds, axes, start, press.normal);
+        start = add(start, mul(press.normal, gap.value_or(.13f) + .25f));
+        start[2] = bounds[2] + bounds[9] + .46f;
+        const float hood_z = std::clamp(bounds[2] - .15f * bounds[9], hips[2] - .24f, hips[2] + .32f);
+        Vec target{start[0], start[1], hood_z};
+        for (float inset : {0.f, .16f, .30f}) {
+            const auto above = add(start, mul(press.normal, inset));
+            const auto hit = chassis_surface(body, above, {above[0], above[1], bounds[2] - bounds[9]});
+            if (hit) {
+                if (std::abs((*hit)[2] - hips[2]) <= .65f) {
+                    target = *hit;
+                    ++press.hood_hits;
+                    break;
+                }
+            }
+        }
+        std::copy(target.begin(), target.end(), press.palms.begin() + 3 * i);
+    }
+}
+
 } // namespace
+
+float vehicle_palm_height(HMODULE game, std::uint32_t vehicle, Vec palm) noexcept {
+    const auto owner = object_for(game, vehicle);
+    const auto body = owner ? dynamic_body(game, owner, 5) : nullptr;
+    const auto surface = chassis_surface(body, add(palm, {0, 0, .34f}), add(palm, {0, 0, -.46f}));
+    return surface ? palm[2] - (*surface)[2] : std::numeric_limits<float>::quiet_NaN();
+}
+
+bool body_local_bounds(const std::byte* body, std::array<float, 3>& lower,
+                       std::array<float, 3>& upper) noexcept {
+    const auto shape = body ? field<Bytes>(body, 0x10) : nullptr;
+    if (!shape) return false;
+    using GetBounds = void(__thiscall *)(Bytes, const float *, float, float *);
+    const auto get_bounds = field<GetBounds>(field<Bytes>(shape, 0), 0x1c);
+    alignas(16) constexpr float identity[16]{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0};
+    alignas(16) std::array<float, 8> bounds{};
+    get_bounds(shape, identity, 0.f, bounds.data());
+    lower = {bounds[0], bounds[1], bounds[2]};
+    upper = {bounds[4], bounds[5], bounds[6]};
+    return finite(lower) && finite(upper);
+}
 
 bool crossed_static_floor(HMODULE game, Vec previous, Vec proposed, float &surface_y) noexcept {
     if (!game || game != GetModuleHandleW(nullptr))
         return false;
     CastCounts counts;
     const std::set<std::uint32_t> excluded;
-    Sampler cast{game, excluded, counts, true};
+    Sampler cast{game, excluded, counts, StaticSurface::floor};
     return confirmed_floor_crossing(cast, previous, proposed, surface_y);
+}
+
+bool crossed_static_wall(HMODULE game, Vec previous, Vec proposed, Vec &normal, Vec &correction) noexcept {
+    if (!game || game != GetModuleHandleW(nullptr))
+        return false;
+    CastCounts counts;
+    const std::set<std::uint32_t> excluded;
+    Sampler cast{game, excluded, counts, StaticSurface::wall};
+    return confirmed_wall_crossing(cast, previous, proposed, normal, correction);
 }
 
 float update_water(HMODULE game, NmWorld *world, NmAgent *agent, const CollisionFocus &pelvis,
@@ -1061,6 +1308,39 @@ void WorldCollision::reset() noexcept {
     state_.reset();
 }
 
+bool WorldCollision::fast_vehicle_at_impact(Vec position, Vec velocity, float speed_limit) const noexcept {
+    if (!state_ || !finite(position) || !finite(velocity) || player_contact::length(velocity) <= speed_limit)
+        return false;
+    const auto at = sdk_space(position), incoming = sdk_space(velocity);
+    return std::any_of(state_->box_slots.begin(), state_->box_slots.end(), [&](const auto &slot) {
+        return slot.present && matches_vehicle_launch(slot.last, at, incoming, speed_limit);
+    });
+}
+
+VehicleWallPress WorldCollision::vehicle_wall_press(HMODULE game, Vec hips, Vec chest,
+                                                     const VehicleWallPress &previous, bool brace) const noexcept {
+    if (!state_ || !state_->native_world || !game || !finite(hips) || !finite(chest)) return {};
+    const std::set<std::uint32_t> excluded;
+    CastCounts counts;
+    Sampler cast{game, excluded, counts, StaticSurface::wall};
+    if (const int box = active_box_for_vehicle(previous.vehicle); box >= 0) {
+        if (auto press = detect_vehicle_press(state_->box_slots[box].last, box, hips, chest, previous, cast);
+            press.vehicle) {
+            if (brace && !press.withdrawing) sample_press_hood(press, state_->box_slots[box].last, hips, game);
+            return press;
+        }
+    }
+    VehicleWallPress strongest{};
+    for (std::size_t i = 0; i < state_->box_slots.size(); ++i) {
+        const auto &slot = state_->box_slots[i];
+        if (!slot.present || slot.last.owner == previous.vehicle) continue;
+        auto press = detect_vehicle_press(slot.last, static_cast<int>(i), hips, chest, {}, cast, slot.approach);
+        if (press.pressure > strongest.pressure) strongest = press;
+    }
+    if (brace && strongest.vehicle) sample_press_hood(strongest, state_->box_slots[strongest.box].last, hips, game);
+    return strongest;
+}
+
 void WorldCollision::sample_player(HMODULE game, float elapsed_seconds) noexcept {
     if (!state_)
         return;
@@ -1131,7 +1411,7 @@ bool WorldCollision::update(HMODULE game, NmWorld *world, std::span<const Collis
         state_->native_world = native_world;
         state_->dirty |= level_changed;
         if (level_changed || actors.empty()) {
-            state_->box_slots.clear();
+            if (level_changed) state_->box_slots.clear();
             state_->previous_player = state_->current_player = {};
             state_->feet = {};
             if (level_changed) state_->logged_player_shape = nullptr;
