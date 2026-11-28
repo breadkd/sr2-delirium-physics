@@ -2,7 +2,7 @@
 
 Delirium Physics brings active ragdolls to the Windows PC version of Saints Row 2. Players and NPCs try to keep their balance, brace for falls and react to punches, gunshots, explosions and moving vehicles. Run into a pedestrian to make them stumble, walk into a fallen NPC to push them, or press **F10** on foot to try balancing your own character. The integration has been tested in single-player with Saints Row 2: Juiced 9.3.2.
 
-## Install v0.7.0 on Windows
+## Install v0.8.0 on Windows
 
 > [!WARNING]
 > Microsoft Defender quarantined the v0.6.0 installer as `Trojan:Script/Wacatac.H!ml`. If your antivirus blocks setup, the release also includes a portable ZIP. [Portable installation guide](packaging/Install.md)
@@ -27,6 +27,8 @@ When an NPC survives a gunshot, Delirium tracks the wound as the struck limb mov
 An NPC already fighting you can keep a drawn pistol, SMG, rifle or shotgun during a knockdown. The free hand reaches for the wound while the gun hand tracks you. They can fire from the ground once they can see you and line up the barrel. They use the same weapon and magazine. Semiautomatic pistols fire spaced single shots. The AK usually fires two or three rounds, then pauses about a second or two to aim again. Taking cover or losing sight of you can cut a burst short. Each shot kicks the gun arm back. An AK burst lifts the barrel more than a pistol shot, and a moving arm gives shots more spread.
 
 If the free hand itself is hurt, they draw it toward their chest. For a hit squarely in the middle of the back, they reach toward the shoulder on the free-hand side. The hand can stay in front of that shoulder, especially while the other arm is holding up a rifle.
+
+Taser hits make the player and NPCs jolt as they try to keep their balance. Their legs gradually give way and they fall to the floor. A short hit can leave a brief tremor as their knees buckle.
 
 When a car hits a standing pedestrian, SR2 handles the initial impact and damage. Once Delirium takes over, the moving car pushes the pedestrian through Delirium's solver. A surviving pedestrian squeezed upright against a wall can brace both palms on the hood and release them as the car backs away. SR2's chassis and suspension ignore the rigid bodies that mirror the Delirium pose, so the wheels can reach the pavement beneath the pedestrian.
 
