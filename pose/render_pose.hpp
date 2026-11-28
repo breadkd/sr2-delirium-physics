@@ -11,7 +11,7 @@ struct RenderMetrics {
     float max_position_error{}, max_axis_error{}, max_skin_shift{};
 };
 
-enum class RenderState { ragdoll, physical_rise, standing_handoff };
+enum class RenderState { ragdoll, physical_rise, standing_handoff, vehicle_exit };
 
 // Run on the game thread after the stock human ragdoll pose is written. Frames
 // are the native-world xyz + xyzw output of world_frames, indexed by asset bone.

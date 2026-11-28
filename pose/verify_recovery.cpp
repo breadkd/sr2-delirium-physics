@@ -1,5 +1,6 @@
 #include "recovery_pose.hpp"
 #include "standing_pose.hpp"
+#include "../mod/recovery_timing.hpp"
 
 #include <algorithm>
 #include <array>
@@ -232,9 +233,35 @@ void standing_half_turn() {
     std::copy_n(next.begin() + 10, 4, b.begin());
     require(rotation_error(a, b) < 3., "The live standing joint flipped when its target crossed a half-turn");
 }
+void stock_recovery_timing() {
+    using Timing = sr2::RecoveryTiming;
+    for (unsigned ticks : {1u, 2u}) {
+        Timing timing;
+        for (unsigned t = 0; t < 30; ++t)
+            timing.sample(ticks, true, false, false, false);
+        require(!timing.ready(), "A quiet airborne body started a get-up");
+        for (unsigned t = 0; t < Timing::required_ticks; t += ticks) {
+            require(!timing.ready(), "A single impact started a get-up");
+            timing.sample(ticks, true, true, false, false);
+        }
+        require(timing.ready() && timing.posture == Timing::Posture::down, "A settled landing was missed");
+        timing.sample(ticks, true, false, false, false);
+        require(!timing.ready(), "A missed ground contact authorized a get-up");
+        timing.sample(ticks, true, true, false, false);
+        require(timing.ready(), "A brief contact-manifold gap lost the landing");
+        timing.sample(ticks, false, true, false, false);
+        require(!timing.ready() && !timing.quiet_ticks, "A new impact retained an old recovery window");
+        for (unsigned t = 0; t < Timing::required_ticks; t += ticks)
+            timing.sample(ticks, true, true, true, true);
+        require(timing.ready() && timing.posture == Timing::Posture::standing, "A caught balance triggered a floor get-up");
+        timing.sample(ticks, true, true, true, false);
+        require(!timing.ready(), "A stumbling character was released as standing");
+    }
+}
 } // namespace
 
 int main() try {
+    stock_recovery_timing();
     measured_crossing();
     ordinary_and_restart();
     antipodes_and_rate();
