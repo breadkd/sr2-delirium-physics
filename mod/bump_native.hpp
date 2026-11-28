@@ -10,9 +10,11 @@ struct Contact {
     native::Vec point{}, direction{}; // Delirium world, Z up; direction from player to recipient.
     float closing{};                  // Metres per second along the contact normal.
     std::uint64_t order{};
+    native::Vec incoming{};           // Measured pre-contact locomotion, Z up.
 };
 
 void sample(float seconds) noexcept;
+native::Vec recent_velocity(native::Object human) noexcept;
 bool next(Contact& contact) noexcept;
 void clear() noexcept;
 bool supported() noexcept;

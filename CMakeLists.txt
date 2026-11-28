@@ -8,6 +8,7 @@ add_subdirectory(host)
 add_library(sr2_ragdolls STATIC
     mod/armed_native.cpp
     mod/armed_response.cpp
+    mod/bailout_camera.cpp
     mod/bump_native.cpp
     mod/carjack_native.cpp
     mod/door_grip.cpp
@@ -16,13 +17,10 @@ add_library(sr2_ragdolls STATIC
     mod/hit_events.cpp
     mod/impact_context.cpp
     mod/native_ragdoll.cpp
-    mod/recovery_blend.cpp
-    mod/standing_handoff.cpp
+    mod/player_bailout.cpp
     mod/vehicle_contacts.cpp
-    pose/recovery_pose.cpp
     pose/rig.cpp
-    pose/standing_pose.cpp
-    pose/supported_stance.cpp
+    pose/vehicle_exit.cpp
     pose/render_pose.cpp)
 target_compile_features(sr2_ragdolls PRIVATE cxx_std_20)
 target_compile_definitions(sr2_ragdolls PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECURE_NO_WARNINGS)

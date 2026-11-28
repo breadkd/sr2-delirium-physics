@@ -415,12 +415,26 @@ void verify_car_doors(World& world, const Rig& rig) {
                 "Cannot admit a character on a car that is already moving");
     }
     for (int i = 0; i < 40; ++i) {
-        for (auto& car : cars)
+        for (auto& car : cars) {
+            car.speed = std::min(8.f, car.speed + 10.f / 60.f);
             car.advance();
+        }
         submit(world, cars, 2);
         for (unsigned id : ids)
             calibrate(world, id, rig);
         step(world);
+        if (i == 17) {
+            for (unsigned id : ids) {
+                Hands pins{};
+                const auto palms = rendered_palms(world, id, rig);
+                require(nm_agent_car_door_pins(world.actor(id), world.scene(), pins[0].data(), pins[1].data()) == 1,
+                        "Pullaway grab lost its two pins");
+                const float left = length(sub(palms[0], pins[0])), right = length(sub(palms[1], pins[1]));
+                std::printf("Pullaway grip after 0.30 s, left/right palm-to-pin %.3f/%.3f m.\n", left, right);
+                require(left < .23f && right < .23f,
+                        "Both hands must reach the moving door during the initial pullaway");
+            }
+        }
     }
     first = world.actor(ids[0]);
     second = world.actor(ids[1]);

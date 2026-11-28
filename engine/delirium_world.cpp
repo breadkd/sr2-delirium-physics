@@ -133,7 +133,7 @@ std::unique_ptr<World> World::open(const std::filesystem::path& gta_iv,
         return {};
     }
     result->world_.reset(nm_world_create());
-    if (!result->world_) {
+    if (!result->world_ || nm_world_set_car_contact_speed_limit(result->scene(), car_contact_speed_limit) < 0) {
         sdk_error(error);
         return {};
     }
@@ -200,6 +200,18 @@ bool World::start(ActorId id, const SkeletonView& skeleton, std::span<const floa
     entry.bones = n;
     actors_.emplace(id, std::move(entry));
     return true;
+}
+
+bool World::take_animation(ActorId id, std::span<const float> now, std::span<const float> before,
+                           float seconds, std::string& error) {
+    const auto found = actors_.find(id);
+    if (found == actors_.end()) return fail(error, "No physical rig for the animation handoff");
+    const auto& entry = found->second;
+    if (!valid_frames(now, entry.bones) ||
+        (!before.empty() && (!valid_frames(before, entry.bones) || !std::isfinite(seconds) || seconds <= 0.f)))
+        return fail(error, "Invalid poses for the animation handoff");
+    return nm_rig_take(entry.rig.get(), entry.agent.get(), now.data(), before.empty() ? nullptr : before.data(),
+                       seconds) >= 0 || sdk_error(error);
 }
 
 bool World::stop(ActorId id) {
@@ -291,12 +303,12 @@ bool World::rise_state(ActorId id, RiseState& out) const {
     out.active = entry.rising;
     out.balance_check = entry.balancing_rise;
     using Vec = std::array<float, 3>;
-    Vec hip{}, head{}, left{}, right{}, velocity{}, feet[2]{};
+    Vec hip{}, head{}, left{}, right{}, center{}, velocity{}, feet[2]{};
     const auto part = [&](int k, Vec& p) { return nm_agent_get_part_transform(a, k, p.data(), nullptr) == 0; };
     if (!part(0, hip) || !part(12, head) ||
         nm_agent_get_joint(a, 14, nullptr, left.data(), nullptr, nullptr, nullptr) <= 0 ||
         nm_agent_get_joint(a, 18, nullptr, right.data(), nullptr, nullptr, nullptr) <= 0 || !part(3, feet[0]) ||
-        !part(6, feet[1]) || nm_agent_get_com(a, nullptr, velocity.data()) < 0)
+        !part(6, feet[1]) || nm_agent_get_com(a, center.data(), velocity.data()) < 0)
         return false;
     const float width = std::hypot(right[0] - left[0], right[1] - left[1]);
     if (width > .001f)
@@ -333,6 +345,19 @@ bool World::rise_state(ActorId id, RiseState& out) const {
     out.hip_height = hip[2] - hip_floor;
     out.head_height = head[2] - hip_floor;
     out.supported = mid_floor && (foot_support[0] || foot_support[1]);
+    if (out.supported) {
+        // Project the centre of mass onto the span of the feet that are
+        // actually in contact. A lifted or sliding body still follows the rise.
+        const Vec& first = foot_support[0] ? feet[0] : feet[1];
+        const Vec& last = foot_support[1] ? feet[1] : feet[0];
+        const float dx = last[0] - first[0], dy = last[1] - first[1];
+        const float x = center[0] - first[0], y = center[1] - first[1];
+        const float along = std::clamp((x * dx + y * dy) / std::max(.0001f, dx * dx + dy * dy), 0.f, 1.f);
+        out.over_feet = out.hip_height > .82f * entry.standing_hip && out.head_height > .72f * entry.standing_head &&
+                        out.torso_up > .62f && out.speed < .85f &&
+                        std::max(out.foot_height[0], out.foot_height[1]) < .20f * entry.standing_hip &&
+                        std::hypot(x - along * dx, y - along * dy) < .21f * entry.standing_hip;
+    }
     out.grounded = out.supported;
     if (!out.grounded && (entry.rising || out.hip_height < .6f * entry.standing_hip)) {
         for (int i = 0; i < part_count; ++i) {
@@ -356,7 +381,7 @@ bool World::rise_state(ActorId id, RiseState& out) const {
     return true;
 }
 
-bool World::begin_rise(ActorId id, std::string& error) {
+bool World::begin_rise(ActorId id, std::string& error, bool contact_driven) {
     error.clear();
     const auto it = actors_.find(id);
     if (it == actors_.end())
@@ -380,16 +405,18 @@ bool World::begin_rise(ActorId id, std::string& error) {
         return true;
     }
     if (nm_agent_task_stop(a) < 0 || nm_msg_send_text(a, scene(), "stopAllBehaviours") < 0 ||
-        nm_agent_muscle_rise(a, scene(), 1, .65f) < 0)
+        nm_agent_muscle_rise(a, scene(), 1, contact_driven ? 0.f : .65f) < 0)
         return sdk_error(error);
     entry.rising = true;
     entry.balancing_rise = false;
     entry.stable_steps = 0;
     entry.rise.clear();
+    entry.rise.contact_driven = contact_driven;
     return true;
 }
 
-bool World::rise_target(ActorId id, std::span<const float> frames, std::string& error) {
+bool World::rise_target(ActorId id, std::span<const float> frames, std::string& error, bool allow_standing_balance,
+                        std::array<float, 2> hand_load) {
     error.clear();
     const auto it = actors_.find(id);
     if (it == actors_.end() || !it->second.rising)
@@ -398,6 +425,8 @@ bool World::rise_target(ActorId id, std::span<const float> frames, std::string& 
     if (!valid_frames(frames, entry.bones))
         return fail(error, "The get-up target does not fit this character.");
     entry.rise.target(frames);
+    entry.rise.hand_load = hand_load;
+    entry.allow_standing_balance = allow_standing_balance;
     return true;
 }
 
@@ -421,7 +450,9 @@ bool World::observe_rise(ActorId id, Actor& entry) {
     auto* agent = entry.agent.get();
     entry.stable_steps = state.stable ? std::min(entry.stable_steps + 1u, 100u) : 0;
     if (!entry.balancing_rise) {
-        if (entry.stable_steps < 5)
+        // A person can briefly be balanced during the foot change at the end
+        // of an authored rise. Let the muscles finish that step before idle.
+        if (!entry.allow_standing_balance || entry.stable_steps < 5)
             return true;
         const int result = nm_agent_resume_standing(agent, scene());
         if (result == 1) {
@@ -448,7 +479,7 @@ bool World::observe_rise(ActorId id, Actor& entry) {
     std::array<float, 3> pelvis{};
     if (nm_agent_get_part_transform(agent, 0, pelvis.data(), nullptr) < 0 ||
         nm_msg_send_text(agent, scene(), "bodyBalance start=false") < 0 ||
-        nm_agent_muscle_rise(agent, scene(), 1, .65f) < 0)
+        nm_agent_muscle_rise(agent, scene(), 1, entry.rise.contact_driven ? 0.f : .65f) < 0)
         return false;
     entry.balancing_rise = false;
     entry.rise.place_retry(pelvis, pelvis[2] - state.hip_height);

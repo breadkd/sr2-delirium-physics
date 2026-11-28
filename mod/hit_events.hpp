@@ -43,6 +43,7 @@ struct ShotLocation {
     int part{-1};
     native::Vec at{}, local{}, normal{};
     const char* source{};
+    bool moving_balance{};
 };
 
 inline bool is_leg_hit(const Gunshot& shot) noexcept { return shot.part >= 1 && shot.part <= 6; }
@@ -55,7 +56,7 @@ bool next_shot(Gunshot& out) noexcept;
 // mod to request a new SR2 ragdoll after the native shot had already finished.
 bool react(const Gunshot& shot, NmAgent* agent, const NmWorld* scene,
            bool supply_point_push = false, ShotLocation* location = nullptr,
-           std::span<const std::array<float, 2>> fitted_capsules = {}) noexcept;
+           std::span<const std::array<float, 2>> fitted_capsules = {}, native::Vec incoming = {}) noexcept;
 
 // Snapshot the original dynamic mass before changing the body's motion type.
 Binding capture(native::Object body, int part) noexcept;

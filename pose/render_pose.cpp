@@ -42,7 +42,9 @@ bool write_render_pose(Bytes image, Bytes human, std::span<const float> frames, 
     result = {};
     if (!image || !human) return false;
     const auto state = field<std::uint8_t>(human, 0x595);
-    if (allowed == RenderState::standing_handoff) {
+    if (allowed == RenderState::vehicle_exit) {
+        if (state > 1) return false;
+    } else if (allowed == RenderState::standing_handoff) {
         if (state != 0) return false;
     } else if (state != 1 && state != 2 && !(state == 3 && allowed == RenderState::physical_rise)) {
         return false;
@@ -113,9 +115,12 @@ bool write_render_pose(Bytes image, Bytes human, std::span<const float> frames, 
     }
     const auto bytes = static_cast<std::size_t>(count)*sizeof(Matrix);
     // Commit the two complete palettes after all mappings and transforms pass.
-    std::memcpy(model, new_model.data(), bytes);
+    // During a seated exit SR2 still evaluates the seat, camera and native
+    // collision proxies from the model palette. Publish the skin independently.
+    if (allowed != RenderState::vehicle_exit) std::memcpy(model, new_model.data(), bytes);
     std::memcpy(skin, new_skin.data(), bytes);
-    if (std::memcmp(model, new_model.data(), bytes) || std::memcmp(skin, new_skin.data(), bytes)) return false;
+    if ((allowed != RenderState::vehicle_exit && std::memcmp(model, new_model.data(), bytes)) ||
+        std::memcmp(skin, new_skin.data(), bytes)) return false;
     metrics.bones = static_cast<unsigned>(count);
     result = metrics;
     return true;

@@ -18,9 +18,10 @@ struct RiseControl {
     };
     std::array<Landmark, 21> landmarks{};
     std::vector<float> frames;
-    float mass{};
+    float mass{}, support_weight{};
     unsigned steps{}, unsteady_steps{};
-    bool incoming{};
+    bool incoming{}, contact_driven{};
+    std::array<float, 2> hand_load{};
     Vec target_offset{};
 
     void fit(NmAgent* actor, std::span<const std::int32_t> parts, std::span<const float> bind);

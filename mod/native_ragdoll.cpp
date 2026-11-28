@@ -187,6 +187,9 @@ bool npc(Object human) noexcept {
     // The stock player-human predicate at 0x926600 checks both fields.
     return human && member<unsigned>(human, 0x4c) == 1 && member<unsigned char>(human, 0x3cc) != 1;
 }
+bool recovery_actor(Object human) noexcept {
+    return npc(human) || (human && human == read<Object>(address(0x21703d4)) && member<unsigned>(human, 0x4c) == 1);
+}
 bool getting_up(Object human) noexcept {
     return human && member<unsigned char>(human, 0x595) == 3;
 }
@@ -229,10 +232,37 @@ bool animated_on_foot(Object human) noexcept {
     return human && member<unsigned char>(human, 0x595) == 0 && free_on_foot(human);
 }
 
+// Native root-motion placement at 0x9A5276 keeps the avatar, camera target
+// and phantom together without starting a new action on the character.
+static void set_character_origin(Object human, const Vec& position) noexcept {
+    const auto set_origin = address(0x95f090);
+    const Vec* origin = &position;
+    __asm {
+        push 0
+        push -1
+        push 0
+        push origin
+        mov eax, human
+        call set_origin
+        add esp, 16
+    }
+}
+
+bool place_exiting_player(const Ragdoll& doll, Vec origin) noexcept {
+    const auto human = doll.human;
+    if (!human || !local_player(doll) || human_for_owner(doll.owner) != human || !owned_locally(human) ||
+        member<unsigned char>(human, 0x595) || !finite(origin)) return false;
+    const auto controller = member<Object>(human,0x570);
+    if (!controller || !member<Object>(controller,8) || !member<Object>(controller,0x10) ||
+        !member<Object>(controller,0x14)) return false;
+    set_character_origin(human,origin);
+    return true;
+}
+
 bool place_upright(const Ragdoll& doll, Vec ground_origin, Vec forward) noexcept {
     const auto human = doll.human;
     if (!human || !doll.record || human_for_owner(doll.owner) != human ||
-        member<std::uint32_t>(doll.record, 0xf70) != doll.owner || !npc(human) ||
+        member<std::uint32_t>(doll.record, 0xf70) != doll.owner || !recovery_actor(human) ||
         !finite(ground_origin) || !finite(forward) || !owned_locally(human) || !free_on_foot(human) ||
         dead(doll) || member<unsigned char>(human, 0x591) != 7) return false;
     const auto mode = member<unsigned char>(human, 0x595), state = member<unsigned char>(human, 0x592);
@@ -267,17 +297,7 @@ bool place_upright(const Ragdoll& doll, Vec ground_origin, Vec forward) noexcept
 
     // Use the same character/controller placement as stock recovery root
     // motion at 0x9A5276. SR2 maintains three origin copies and the phantom.
-    const auto set_origin = address(0x95f090);
-    const Vec* origin = &ground_origin;
-    __asm {
-        push 0
-        push -1
-        push 0
-        push origin
-        mov eax, human
-        call set_origin
-        add esp, 16
-    }
+    set_character_origin(human,ground_origin);
     constexpr std::array<int, 2> expired{-1, -1};
     constexpr float complete = 1.f;
     std::memcpy(human + 0xae8, expired.data(), sizeof(expired));
@@ -294,11 +314,15 @@ bool request_native_ragdoll(Object human, int duration_ms) noexcept {
     return reinterpret_cast<ApplyHit>(address(0x9ac180))(human, duration_ms, 0, 0, 0, 0, 1, 0) != 0;
 }
 
-bool can_hold_pose(Object human) noexcept {
-    if (!npc(human)) return false;
+bool can_begin_recovery(Object human) noexcept {
+    if (!recovery_actor(human)) return false;
     const auto mode = member<unsigned char>(human, 0x595);
     // SR2 can retain a live slot while blending into an explicit get-up (3).
     return mode != 0 && mode != 3 && owned_locally(human) && free_on_foot(human);
+}
+
+bool can_hold_pose(Object human) noexcept {
+    return npc(human) && can_begin_recovery(human);
 }
 
 bool request_hit_ragdoll(Object human, int duration_ms) noexcept {

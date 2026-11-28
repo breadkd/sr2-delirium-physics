@@ -75,6 +75,9 @@ void RiseControl::fit(NmAgent* actor, std::span<const std::int32_t> parts, std::
 void RiseControl::clear() {
     frames.clear();
     steps = unsteady_steps = 0;
+    support_weight = 0.f;
+    contact_driven = false;
+    hand_load = {};
     incoming = false;
     target_offset = {};
 }
@@ -98,6 +101,7 @@ void RiseControl::target(std::span<const float> pose) {
 void RiseControl::place_retry(Vec hip, float floor) {
     if (frames.empty())
         return;
+    support_weight = 0.f;
     const Vec& old = landmarks[0].goal;
     const Vec delta{hip[0] - old[0], hip[1] - old[1],
                     floor + .065f - std::min(landmarks[3].goal[2], landmarks[6].goal[2])};
@@ -125,9 +129,18 @@ bool RiseControl::drive(NmAgent* actor, NmRig* rig, NmWorld* world, bool stable)
     for (const int part : {3, 6, 2, 5, 16, 20}) {
         if (!touches[part])
             continue;
-        load[part] = (part == 3 || part == 6) ? 1.f : (part == 16 || part == 20) ? .4f : .55f;
+        const bool hand = part == 16 || part == 20;
+        load[part] = (part == 3 || part == 6) ? 1.f : hand ? .4f : .55f;
+        if (contact_driven && hand) {
+            // The lowered hand in the GTA take is the arm the chest presses
+            // through. Gradually offload it when its target leaves the floor.
+            load[part] += 1.45f * hand_load[part == 16 ? 0 : 1];
+        }
         total += load[part];
     }
+    // Build load over several physics steps as a palm, shin or foot finds
+    // purchase. A fleeting contact should not immediately lift the pelvis.
+    support_weight = std::clamp(support_weight + (total > 0.f ? 1.f / 15.f : -1.f / 8.f), 0.f, 1.f);
     // A flat or side-lying person first rolls/pushes off the contacted trunk
     // and thighs. Prefer hands, knees and feet as soon as they bear weight.
     if (total == 0.f) {
@@ -156,7 +169,8 @@ bool RiseControl::drive(NmAgent* actor, NmRig* rig, NmWorld* world, bool stable)
     }
     // The trunk presses on the actual supporting shapes. The equal reaction
     // travels through the contact solver, including friction on ramps/steps.
-    const float buildup = std::min(1.f, steps / 6.f);
+    const float progress = std::min(1.f, steps / 18.f);
+    const float buildup = progress * progress * (3.f - 2.f * progress);
     for (const int part : {0, 10}) {
         if (landmarks[part].bone < 0)
             continue;
@@ -164,6 +178,13 @@ bool RiseControl::drive(NmAgent* actor, NmRig* rig, NmWorld* world, bool stable)
         const Vec error = sub(landmarks[part].goal, position[part]);
         Vec effort = mul(sub(mul(error, 125.f), mul(velocity[part], 13.f)), share);
         effort[2] += 3.f * share;
+        if (part == 0 && effort[2] > 0.f) {
+            // Someone lying flat can have both heels touching without being
+            // ready to stand. Let the shoulders roll or press off first.
+            const float chest_lead = std::clamp((position[10][2] - position[0][2]) / .24f, 0.f, 1.f);
+            const float transfer = touches[0] || touches[9] || touches[10] ? chest_lead : 1.f;
+            effort[2] *= std::lerp(.32f, 1.f, support_weight * transfer);
+        }
         effort = limit(effort, gravity * (part == 10 ? .82f : .70f) * buildup);
         pushes[part] = add(pushes[part], effort);
         for (const int contact : support_parts) {
@@ -181,8 +202,27 @@ bool RiseControl::drive(NmAgent* actor, NmRig* rig, NmWorld* world, bool stable)
         const Vec error =
             sub(sub(landmarks[part].goal, landmarks[root].goal), sub(position[part], position[root]));
         const Vec speed = sub(velocity[part], velocity[root]);
-        const Vec effort = limit(mul(sub(mul(error, 85.f), mul(speed, 9.f)), hand ? .05f : .12f),
-                                 gravity * (hand ? .12f : .25f) * buildup);
+        const float max_effort = gravity * (hand ? .12f : .25f) * buildup;
+        Vec effort = limit(mul(sub(mul(error, 85.f), mul(speed, 9.f)), hand ? .05f : .12f), max_effort);
+        if (touches[part]) {
+            // A planted palm, knee or foot carries weight while the trunk
+            // moves over it. Release it progressively when the clip lifts it.
+            const float lift = landmarks[part].goal[2] - position[part][2];
+            const float planted = support_weight * std::clamp(1.f - lift / .12f, 0.f, 1.f);
+            const Vec resist = limit({-velocity[part][0] * 6.f, -velocity[part][1] * 6.f, 0.f}, max_effort);
+            for (int axis = 0; axis < 2; ++axis)
+                effort[axis] = std::lerp(effort[axis], resist[axis], planted);
+            effort = limit(effort, max_effort);
+        }
+        if (hand && contact_driven) {
+            // A supporting arm presses down and back against its planted
+            // palm. The opposite force acts on the chest through the shoulder.
+            const float load_fraction = hand_load[part == 16 ? 0 : 1];
+            Vec press = sub(mul(sub(landmarks[part].goal, position[part]), 24.f), mul(velocity[part], 2.2f));
+            press[2] -= .13f * gravity;
+            press = limit(press, gravity * .26f * buildup);
+            for (int axis=0; axis<3; ++axis) effort[axis]=std::lerp(effort[axis],press[axis],load_fraction);
+        }
         pushes[part] = add(pushes[part], effort);
         pushes[root] = sub(pushes[root], effort);
     }

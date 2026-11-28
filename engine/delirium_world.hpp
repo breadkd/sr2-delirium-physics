@@ -15,6 +15,7 @@
 namespace sr2::engine {
 
 using ActorId = std::uint32_t; // The host's generation-aware character handle.
+inline constexpr float car_contact_speed_limit = 16.f; // metres per second
 
 // Parent indices precede children. Each frame is world xyz and quaternion xyzw
 // in Delirium's right-handed, Z-up metre space.
@@ -44,7 +45,7 @@ struct RiseState {
     std::array<float, 3> ground{}, forward{};
     std::array<float, 2> foot_height{};
     float hip_height{}, head_height{}, torso_up{}, speed{};
-    bool active{}, grounded{}, supported{}, upright{}, stable{}, ready{}, balance_check{};
+    bool active{}, grounded{}, supported{}, over_feet{}, upright{}, stable{}, ready{}, balance_check{};
 };
 
 // Owned and called on the game's simulation thread. A world spans all active
@@ -62,6 +63,9 @@ public:
     bool start(ActorId id, const SkeletonView& skeleton, std::span<const float> now,
                std::span<const float> previous_frames, float sample_seconds,
                Reaction reaction, std::string& error);
+    // After calibrating native proxies, release the body from the last animated pose.
+    bool take_animation(ActorId id, std::span<const float> now, std::span<const float> previous,
+                        float seconds, std::string& error);
     bool stop(ActorId id);
     bool react(ActorId id, Reaction reaction, std::string& error);
     bool begin_aim(ActorId id, int gun_hand, const std::array<float, 3>& muzzle,
@@ -72,8 +76,9 @@ public:
     bool aim_state(ActorId id, AimState& out) const;
     void stop_aim(ActorId id);
     bool rise_state(ActorId id, RiseState& out) const;
-    bool begin_rise(ActorId id, std::string& error);
-    bool rise_target(ActorId id, std::span<const float> world_sdk_frames, std::string& error);
+    bool begin_rise(ActorId id, std::string& error, bool contact_driven = false);
+    bool rise_target(ActorId id, std::span<const float> world_sdk_frames, std::string& error,
+                     bool allow_standing_balance = true, std::array<float, 2> hand_load = {});
     void cancel_rise(ActorId id);
     // The first callback samples host contacts once for the elapsed interval.
     // The second observes the current solver pose before each fixed tick.
@@ -101,7 +106,7 @@ private:
         std::array<std::array<float, 2>, 21> capsules{};
         std::size_t bones = 0;
         float standing_hip{}, standing_head{};
-        bool rising{}, balancing_rise{};
+        bool rising{}, balancing_rise{}, allow_standing_balance = true;
         unsigned stable_steps{};
         RiseControl rise;
     };

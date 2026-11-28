@@ -2,10 +2,10 @@
 
 Delirium Physics brings active ragdolls to the Windows PC version of Saints Row 2. Players and NPCs try to keep their balance, brace for falls and react to punches, gunshots, explosions and moving vehicles. Run into a pedestrian to make them stumble, walk into a fallen NPC to push them, or press **F10** on foot to try balancing your own character. The integration has been tested in single-player with Saints Row 2: Juiced 9.3.2.
 
-## Install v0.6.0 on Windows
+## Install v0.7.0 on Windows
 
 > [!WARNING]
-> Microsoft Defender is likely to block `SR2Delirium-Setup.exe` for v0.6.0. During testing, Defender quarantined both the GitHub download and the local build as `Trojan:Script/Wacatac.H!ml`. Other antivirus products may also flag it.
+> Microsoft Defender quarantined the v0.6.0 installer as `Trojan:Script/Wacatac.H!ml`. If your antivirus blocks setup, the release also includes a portable ZIP. [Portable installation guide](packaging/Install.md)
 
 **Juiced Patch is required.** You need Windows 10 or 11, Saints Row 2 for PC with the final 1.2 physics build, and your own PC installation of **Grand Theft Auto IV**, version **1.2.0.59** or **1.0.8.0**. Setup can install Juiced for you. The first installation downloads Delirium's character-data exporter (about 159 MiB).
 
@@ -22,15 +22,15 @@ At takeover the mod fits Delirium's 21 body parts to the character's current ani
 
 If a surviving NPC catches their balance, they can go straight back to walking. On the ground, Delirium uses SR2's face-up or face-down motion to guide the NPC's muscles. Their body stays under physics control as they rise, and SR2 takes over walking once they can stand on their own.
 
-When an NPC survives a gunshot, Delirium tracks the wound as the struck limb moves. A leg shot makes the NPC give way and reach down to hold the injured leg. The reach uses the palm position from the NPC's own model. To see it in free roam, fire a single pistol round into a standing NPC's thigh or calf and give them time to react.
+When an NPC survives a gunshot, Delirium tracks the wound as the struck limb moves. An NPC who is already running can take recovery steps and reach for the wound while slowing down. A leg shot can make the NPC give way and reach down to hold the injured leg. The reach uses the palm position from the NPC's own model. To see it in free roam, fire a single pistol round into a standing NPC's thigh or calf and give them time to react.
 
 An NPC already fighting you can keep a drawn pistol, SMG, rifle or shotgun during a knockdown. The free hand reaches for the wound while the gun hand tracks you. They can fire from the ground once they can see you and line up the barrel. They use the same weapon and magazine. Semiautomatic pistols fire spaced single shots. The AK usually fires two or three rounds, then pauses about a second or two to aim again. Taking cover or losing sight of you can cut a burst short. Each shot kicks the gun arm back. An AK burst lifts the barrel more than a pistol shot, and a moving arm gives shots more spread.
 
 If the free hand itself is hurt, they draw it toward their chest. For a hit squarely in the middle of the back, they reach toward the shoulder on the free-hand side. The hand can stay in front of that shoulder, especially while the other arm is holding up a rifle.
 
-When a car hits a standing pedestrian, SR2 handles the initial impact and damage. Once Delirium takes over, the moving car pushes the pedestrian through Delirium's solver. SR2's chassis and suspension ignore the rigid bodies that mirror the Delirium pose, so the wheels can reach the pavement beneath the pedestrian.
+When a car hits a standing pedestrian, SR2 handles the initial impact and damage. Once Delirium takes over, the moving car pushes the pedestrian through Delirium's solver. A surviving pedestrian squeezed upright against a wall can brace both palms on the hood and release them as the car backs away. SR2's chassis and suspension ignore the rigid bodies that mirror the Delirium pose, so the wheels can reach the pavement beneath the pedestrian.
 
-If someone tries to pull you out of the driver's seat, accelerate as they reach the door handle. They can catch it with both hands and drag alongside the car while you keep driving. They let go as you pick up speed or after a few seconds. If you stay parked, the carjacking plays out normally. You can try this in a taxi or an SUV without a special key.
+If someone tries to pull you out of the driver's seat, accelerate as they reach the door handle. Delirium briefly remembers the reach if the entry animation drops out as the car begins to move. The NPC can catch the handle with both hands and be dragged alongside the car until they let go. If you stay parked, the carjacking plays out normally. You can try this in a taxi or an SUV without a special key.
 
 Walk or run into a standing pedestrian to start a Delirium balance reaction. A slow bump jostles them. A direct sprint pushes their whole body in the direction of impact while the shoulder or arm you hit reacts locally. Their footing determines whether they catch themselves or fall. Step clear and run back into them to try another hit.
 
@@ -38,7 +38,9 @@ Walking into a ragdolled NPC pushes the body through the player's collision shap
 
 ## Ragdoll on command
 
-Press **F10** while on foot to give Delirium control of your character for about six seconds. On the ground, your character tries to keep their feet and carries their existing speed into the simulation. Try it while walking or running to see them adjust their stance. In midair they brace for the fall. SR2 handles recovery. Release F10 before pressing it again.
+Press **F10** while on foot to give Delirium control of your character for about six seconds. On the ground, your character tries to keep their feet and carries their existing speed into the simulation. Try it while walking or running to see them adjust their stance. In midair they brace for the fall. Release F10 before pressing it again.
+
+After a knockdown, the player and NPCs use Saints Row 2’s original get-up animation. It starts once the game allows recovery and the body has settled on the ground. A fresh impact or a continuing roll delays it. Characters who catch their balance can go straight back to walking.
 
 To change the binding, edit `RagdollKey` under `[Delirium]` in the game's `SR2Delirium.ini` and restart SR2. The default is `121` for F10. Use `0` to turn the shortcut off. [Windows virtual-key codes](https://learn.microsoft.com/en-us/windows/win32/inputdev/virtual-key-codes)
 

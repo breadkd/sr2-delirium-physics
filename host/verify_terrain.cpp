@@ -113,6 +113,103 @@ void verify_double_sided_pavement() {
     std::puts("Double-sided native pavement retained one winding, the overhead underside and lower deck.");
 }
 
+void verify_walls_and_openings() {
+    constexpr float plane = .25f;
+    const auto wall = [=](Vec from, Vec to) -> std::optional<Hit> {
+        const float step = to[0] - from[0];
+        if (std::abs(step) < 1.e-6f)
+            return {};
+        const float t = (plane - from[0]) / step;
+        if (t < 0 || t > 1)
+            return {};
+        const auto p = add(from, mul(sub(to, from), t));
+        if (std::abs(p[2]) < .45f && p[1] < 2.f)
+            return {}; // Doorway.
+        return Hit{p, p, {step > 0 ? -1.f : 1.f, 0, 0}, t, 0, 12, 23, 0, 0};
+    };
+    auto cast = wall;
+    const Vec focus{.28f, 1.f, .85f};
+    const auto patch = build_patch(terrain_anchor(focus), focus, cast);
+    require(terrain_anchor(focus)[0] < plane && !patch.walls.empty(),
+            "A wall between the actor and its rounded anchor was skipped.");
+    for (const auto& slab : patch.walls)
+        require(slab[0] < plane, "A wall slab protruded from the native face towards the actor.");
+
+    Vec normal{}, correction{};
+    require(confirmed_wall_crossing(cast, focus, {-.85f, .8f, .9f}, normal, correction) && normal == Vec{1, 0, 0} &&
+                std::abs(-.85f + correction[0] - (plane + .08f)) < .001f &&
+                confirmed_wall_crossing(cast, {-.2f, .8f, .9f}, {1.25f, .6f, .9f}, normal, correction) &&
+                normal == Vec{-1, 0, 0}, "A fast crossing was not caught on both sides of the native wall.");
+    require(confirmed_wall_crossing(cast, {.255f, 1.f, .6f}, {.245f, .95f, 1.4f}, normal, correction) &&
+                std::abs(1.4f + correction[2] - 1.f) < .001f &&
+                !confirmed_wall_crossing(cast, {.28f, 1.f, 0.f}, {-.85f, .8f, 0.f}, normal, correction) &&
+                !confirmed_wall_crossing(cast, focus, {.28f, .8f, 1.1f}, normal, correction) &&
+                !confirmed_wall_crossing(cast, focus, {.29f, .8f, .9f}, normal, correction),
+            "The sweep misread a glancing crossing, open doorway or separating path.");
+    std::puts("Near-side wall slabs and fast and glancing sweeps passed with an open doorway.");
+}
+
+void verify_fast_chassis_handoff() {
+    constexpr float q = .70710678f;
+    Platform car{17, {10, 20, .65f, 0, 0, q, q, 1.2f, 2.8f, .6f, -30, 0, 0}, {}, NM_HIT_CAR};
+    require(matches_vehicle_launch(car, {6.7f, 20, 1.0f}, {-26, 1, 0}, 16.f) &&
+                !matches_vehicle_launch(car, {6.7f, 20, 1.0f}, {26, 1, 0}, 16.f) &&
+                !matches_vehicle_launch(car, {6.7f, 23, 1.0f}, {-26, 1, 0}, 16.f) &&
+                !matches_vehicle_launch(car, {6.7f, 20, 1.0f}, {0, 0, -26}, 16.f),
+            "A nearby fast chassis was missed or confused with an unrelated launch.");
+    car.kind = NM_HIT_OBJECT;
+    require(!matches_vehicle_launch(car, {6.7f, 20, 1.0f}, {-26, 1, 0}, 16.f),
+            "A loose object was misclassified as a high-speed chassis.");
+    std::puts("Native fast-chassis handoff matched the oriented bounds and incoming direction.");
+}
+
+void verify_vehicle_wall_press() {
+    const auto wall = [](Vec from, Vec to) -> std::optional<Hit> {
+        const auto ray = sub(to, from);
+        if (ray[2] <= 0 || from[2] > 0 || to[2] < 0) return {};
+        const float time = -from[2] / ray[2];
+        const auto at = add(from, mul(ray, time));
+        if (std::abs(at[0]) > 1.2f) return {};
+        return Hit{at, at, {0, 0, -1}, time, 0, 0, 0, 0, 0};
+    };
+    const Vec hips{0, -.20f, .92f}, chest{0, -.25f, 1.32f};
+    Platform car{23, {0, -3.11f, .71f, 0, 0, 0, 1, 1.05f, 2.86f, .60f, 0, 18, 0}, {}, NM_HIT_CAR};
+    const auto pressed = detect_vehicle_press(car, 5, hips, chest, {}, wall);
+    require(pressed.vehicle == car.owner && pressed.box == 5 && pressed.normal == Vec{0, -1, 0} &&
+                pressed.pressure > .70f, "A closing vehicle failed to load the character against the static wall.");
+    car.geometry[11] = 0;
+    require(detect_vehicle_press(car, 5, hips, chest, pressed, wall).vehicle == car.owner &&
+                !detect_vehicle_press(car, 5, hips, chest, {}, wall).vehicle,
+            "Loaded contact did not distinguish a fresh parked car from a stalled squeeze.");
+    auto approaching = car;
+    approaching.geometry[1] -= .34f;
+    approaching.geometry[11] = 18.f;
+    std::vector<BoxSlot> boxes;
+    assign_boxes(boxes, std::span(&approaching, 1), 1.f / 30.f);
+    assign_boxes(boxes, std::span(&car, 1), 1.f / 30.f);
+    require(detect_vehicle_press(car, 5, hips, chest, {}, wall, boxes.front().approach).vehicle == car.owner,
+            "A car that stopped during its impact lost the previous frame's approach.");
+    assign_boxes(boxes, std::span(&car, 1), 1.f / 30.f);
+    require(!detect_vehicle_press(car, 5, hips, chest, {}, wall, boxes.front().approach).vehicle,
+            "An old approach made a stationary car apply a new squeeze.");
+    car.geometry[11] = -.65f;
+    require(detect_vehicle_press(car, 5, hips, chest, pressed, wall).vehicle == car.owner,
+            "A small rebound discarded pressure before the chassis had opened the gap.");
+    car.geometry[11] = -4.f;
+    const auto backing = detect_vehicle_press(car, 5, hips, chest, pressed, wall);
+    require(backing.vehicle == car.owner && backing.withdrawing && backing.pressure == 0.f,
+            "Backing away failed to release the load while the chassis still overlaps the body.");
+    car.geometry[11] = 18.f;
+    car.geometry[1] -= .60f;
+    require(!detect_vehicle_press(car, 5, hips, chest, pressed, wall).vehicle,
+            "An open gap kept the character under vehicle pressure.");
+    car.geometry[1] += .6f;
+    const Vec adjacent{1.25f, -.20f, 0};
+    require(!detect_vehicle_press(car, 5, add(adjacent, {0, 0, .9f}), add(adjacent, {0, 0, 1.30f}), {}, wall).vehicle,
+            "A passing chassis or the edge of the wall applied false pressure.");
+    std::puts("Vehicle pressure matched the wall and approaching chassis, held at a stop and released on reverse.");
+}
+
 std::string utf8(const std::filesystem::path &path) {
     const auto bytes = path.u8string();
     return {reinterpret_cast<const char *>(bytes.data()), bytes.size()};
@@ -296,6 +393,9 @@ void verify(const std::filesystem::path &gta_iv, const std::filesystem::path &da
     verify_native_shape_reader();
     verify_animated_feet();
     verify_double_sided_pavement();
+    verify_walls_and_openings();
+    verify_fast_chassis_handoff();
+    verify_vehicle_wall_press();
     require(nm_unlock(utf8(gta_iv).c_str()) == 0 && nm_init(utf8(data / L"character.xrt").c_str()) == 0,
             "Unable to initialize the SDK with the private GTA IV data.");
     std::unique_ptr<NmBuild, decltype(&nm_build_destroy)> build(

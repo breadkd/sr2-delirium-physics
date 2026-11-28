@@ -11,6 +11,11 @@
 namespace sr2::door_grip {
 namespace {
 using native::Vec;
+constexpr float departure_speed = .18f;
+constexpr float release_speed = 12.f;
+constexpr float reach_memory = .28f;
+constexpr float reach_travel = .52f;
+constexpr float render_blend = .30f;
 enum class Phase { reaching, requested, attached };
 struct Grip {
     carjack_native::Attempt attempt;
@@ -18,7 +23,7 @@ struct Grip {
     int box = -1;
     float since_reach{}, wait{}, retry{}, held{}, next_sample{.25f}, speed{};
     std::optional<Vec> last_handle, previous_sample, current_sample, display_handle;
-    Vec start{};
+    Vec reached_handle{}, start{};
 };
 std::optional<Grip> grip;
 
@@ -46,15 +51,14 @@ void end(engine::World& world, const char* reason) noexcept {
 
 void observe_reach(float seconds) noexcept {
     if (grip && grip->phase != Phase::reaching) return;
-    if (const auto attempt = carjack_native::attempt()) {
-        if (!grip || grip->attempt.owner != attempt->owner || grip->attempt.human != attempt->human ||
-            grip->attempt.vehicle != attempt->vehicle || grip->attempt.seat != attempt->seat)
-            grip.emplace(Grip{*attempt});
+    if (const auto reach = carjack_native::reachable_attempt()) {
+        if (!grip || grip->attempt != reach->attempt) grip.emplace(Grip{reach->attempt});
+        grip->reached_handle = reach->handle;
         grip->since_reach = 0.f;
     } else if (grip) {
         // SR2 can cancel its entry animation on the exact frame the car pulls away.
         grip->since_reach += seconds;
-        if (grip->since_reach > .15f) grip.reset();
+        if (grip->since_reach > reach_memory) grip.reset();
     }
 }
 } // namespace
@@ -86,13 +90,15 @@ void update(engine::World& world, const WorldCollision& contacts, std::span<cons
         return;
     }
     if (g.phase == Phase::reaching) {
-        // Use actual chassis motion in either direction. A stationary hijack stays in SR2.
-        if (g.speed <= .5f || g.speed >= 12.f) return;
+        // The car can break the native approach on the same tick it starts moving.
+        // Keep the last reachable grab only while that door is still close enough to catch.
+        if (distance(g.reached_handle, handle) > reach_travel) { end(world, "door out of reach"); return; }
+        if (g.speed < departure_speed || g.speed >= release_speed) return;
         if (doll == dolls.end()) {
             g.retry -= seconds;
             if (g.retry > 0.f) return;
             if (!carjack_native::request_ragdoll(a, 1600)) {
-                g.retry = .08f;
+                g.retry = .035f;
                 return;
             }
         }
@@ -103,7 +109,7 @@ void update(engine::World& world, const WorldCollision& contacts, std::span<cons
     if (g.phase == Phase::requested) {
         // SR2 may create the ragdoll later in this substep; use its fitted animated pose.
         g.wait += seconds;
-        if (g.wait > .4f || g.speed >= 12.f) { end(world, "takeover expired"); return; }
+        if (g.wait > .4f || g.speed >= release_speed) { end(world, "takeover expired"); return; }
         if (!actor || doll == dolls.end() || box < 0) return;
         if (distance(native::hip_position(*doll), handle) > 1.85f ||
             nm_agent_task_car_door(actor, world.scene(), box, target.data()) != 0) {
@@ -113,10 +119,11 @@ void update(engine::World& world, const WorldCollision& contacts, std::span<cons
         g.box = box;
         g.start = handle;
         g.phase = Phase::attached;
-        char line[256];
+        char line[280];
         std::snprintf(line, sizeof(line),
-                      "Delirium door grip started owner=%08X vehicle=%08X seat=%d box=%d speed_m_s=%.2f handle=(%.3f,%.3f,%.3f)",
-                      a.owner, a.vehicle, a.seat, box, g.speed, handle[0], handle[1], handle[2]);
+                      "Delirium door grip started owner=%08X vehicle=%08X seat=%d box=%d speed_m_s=%.2f "
+                      "handle=(%.3f,%.3f,%.3f) reach_age_s=%.3f",
+                      a.owner, a.vehicle, a.seat, box, g.speed, handle[0], handle[1], handle[2], g.since_reach);
         host_log(line);
     } else {
         if (!actor || doll == dolls.end() || box != g.box) { end(world, "ragdoll or vehicle removed"); return; }
@@ -164,7 +171,7 @@ Vec render_offset(std::uint32_t owner, unsigned ticks, float interpolation) noex
         correction[k] = handle[k] - std::lerp((*g.previous_sample)[k], (*g.current_sample)[k], interpolation);
     if (distance(correction, {}) > .75f) return {};
     g.display_handle = handle;
-    const float blend = std::min(1.f, 2.f * g.held);
+    const float blend = smooth(g.held / render_blend);
     for (float& v : correction) v *= blend;
     return native::to_sdk(correction);
 }
@@ -178,20 +185,20 @@ Vec publication_offset(std::uint32_t owner) noexcept {
     // Carry the completed pose by the measured door motion for this draw only.
     auto shift = native::subtract(handle, *grip->display_handle);
     if (distance(shift, {}) > .75f) return {};
-    const float blend = smooth(grip->held / .5f);
+    const float blend = smooth(grip->held / render_blend);
     for (float& v : shift) v *= blend;
     return shift;
 }
 
 void align_palms(engine::World& world, std::uint32_t owner, const pose::Rig& rig, std::span<float> frames,
                  const native::Frame& left_hand, const native::Frame& right_hand) noexcept {
-    if (!attached(owner) || !grip->display_handle || grip->held < .35f) return;
+    if (!attached(owner) || !grip->display_handle || grip->held < .22f) return;
     std::array<Vec, 2> pins{};
     if (nm_agent_car_door_pins(world.actor(owner), world.scene(), pins[0].data(), pins[1].data()) != 1) return;
     Vec center{};
     for (int k = 0; k < 3; ++k) center[k] = .5f * (pins[0][k] + pins[1][k]);
     const native::Frame* hands[]{&left_hand, &right_hand};
-    const float acquisition = smooth((grip->held - .35f) / .25f);
+    const float acquisition = smooth((grip->held - .22f) / .18f);
     for (int i = 0; i < 2; ++i) {
         const auto& hand = *hands[i];
         const float gap = distance({hand[0], hand[1], hand[2]}, pins[i]);
