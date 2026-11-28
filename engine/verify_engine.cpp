@@ -15,10 +15,12 @@
 void verify_landing_and_rest(sr2::engine::World& world, const sr2::pose::Rig& rig);
 void verify_living_fall(sr2::engine::World& world, const sr2::pose::Rig& rig);
 void verify_vehicle_contacts(sr2::engine::World& world, const sr2::pose::Rig& rig);
+void verify_bailout_contacts(sr2::engine::World& world, const sr2::pose::Rig& rig);
+void verify_vehicle_animation(std::filesystem::path gta, const sr2::pose::Rig& rig);
 void verify_wound_contacts(sr2::engine::World& world, const sr2::pose::Rig& rig);
 void verify_armed_recoil(sr2::engine::World& world, const sr2::pose::Rig& rig);
 void verify_car_doors(sr2::engine::World& world, const sr2::pose::Rig& rig);
-void verify_physical_rise(sr2::engine::World& world, const sr2::pose::Rig& rig);
+void verify_physical_rise(sr2::engine::World& world, const sr2::pose::Rig& rig, std::filesystem::path gta);
 
 namespace {
 
@@ -304,6 +306,7 @@ int wmain(int argc, wchar_t** argv) {
         const SkeletonView skeleton{rig.parents, rig.parts, rig.bind_frames};
         std::string error;
         auto world = World::open(argv[1], argv[2], error);
+        if (world) verify_vehicle_animation(argv[1], rig);
         check(world != nullptr, error);
         nm_set_carry_pushes(1);
         verify_fit_modes(*world, rig, skeleton);
@@ -391,7 +394,28 @@ int wmain(int argc, wchar_t** argv) {
         verify_wound_contacts(*world, rig);
         verify_armed_recoil(*world, rig);
         verify_car_doors(*world, rig);
-        verify_physical_rise(*world, rig);
+        verify_physical_rise(*world, rig, argv[1]);
+        verify_bailout_contacts(*world, rig);
+        const auto door_frame = at(rig, -1.5f - 9.f / 60.f, 2.f);
+        check(world->start(77, skeleton, first, {}, 0, Reaction::catch_fall, error), error);
+        check(world->take_animation(77, first, door_frame, 1.f / 60, error), error);
+        auto* driver = world->actor(77);
+        float door_speed[3]{};
+        check(nm_agent_get_part_velocity(driver, 0, door_speed, nullptr) == 0 && std::abs(door_speed[0] - 9.f) < .002f,
+              "The calibrated player lost the moving door's release velocity");
+        check(nm_agent_task_jump_roll(driver, world->scene()) == 0 && nm_agent_is_catching_fall(driver) == 1,
+              "The GTA IV road-vehicle task did not begin bracing");
+        bool directional_roll = false;
+        for (int tick = 0; tick < 180 && !directional_roll; ++tick) {
+            run(*world, 1, 1.0 / 60);
+            float use_direction{};
+            directional_roll = nm_agent_get_param(driver, "rollDownStairs", "useCustomRollDir", &use_direction) == 1 &&
+                               use_direction > 0.f;
+        }
+        float direction[3]{};
+        check(directional_roll && nm_agent_get_param(driver, "rollDownStairs", "customRollDir", direction) == 3 &&
+              direction[0] > .99f, "The GTA IV roll did not follow the car's travel");
+        check(world->stop(77), "Could not release the test driver");
         check(nm_world_set_mesh(world->scene(), 0, floor, 4, triangles, 2, nullptr) == 0, "Could not restore the test floor.");
         for (ActorId i = 0; i < 12; ++i) {
             auto frame = at(rig, static_cast<float>(i % 4) * 1.8f - 2.7f, 1.8f);

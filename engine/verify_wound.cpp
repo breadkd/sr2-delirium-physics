@@ -518,6 +518,93 @@ void verify_prop_roll(World &world, const Rig &rig) {
             "Clearing the secondary axis retained the roll drive");
     require(world.stop(actor_id), "The calibrated prop owner was not released");
 }
+
+struct TravelResult {
+    float distance{}, closest{std::numeric_limits<float>::infinity()};
+    int upright{}, gripping{};
+};
+
+TravelResult travelling_wound(World &world, const Rig &rig, const Case &test, float speed) {
+    constexpr float yaw = .62f;
+    const auto pose = standing(rig, yaw);
+    std::string error;
+    if (!world.start(actor_id, {rig.parents, rig.parts, rig.bind_frames}, pose, {}, 0,
+                     sr2::engine::Reaction::balance, error))
+        throw std::runtime_error(error);
+    for (int i = 0; i < 30; ++i) step(world);
+    auto *actor = world.actor(actor_id);
+    Frames bodies{};
+    require(nm_agent_get_part_transforms(actor, bodies[0].data(), 21) == 21,
+            "Cannot read the running target's pose");
+    const Vec start = pos(bodies[0].data());
+    const Vec right = sub(pos(bodies[18].data()), pos(bodies[14].data()));
+    const Vec up = sub(pos(bodies[10].data()), start);
+    Vec forward = cross(up, right);
+    forward[2] = 0.f;
+    forward = normalize(forward);
+    const Vec incoming = mul(forward, speed);
+    const auto hit = hit_surface(world, actor, test, yaw);
+    const Vec direction = mul(hit.normal, -1);
+    const Vec impulse = mul(direction, 50.f);
+    require(nm_agent_apply_impulse(actor, test.part, hit.point.data(), impulse.data()) == 0 &&
+                nm_agent_task_moving_shot(actor, world.scene(), "PISTOL_WEAPON", test.part, hit.point.data(),
+                                          direction.data(), 180.f, 50.f, incoming.data()) == 1,
+            "The measured runner did not start a moving shot reaction");
+    Skeleton skin(rig);
+    skin.read(world, rig);
+    const Vec visible = add(hit.point, mul(hit.normal, test.visible_offset));
+    require(nm_agent_set_wound_palms(actor, skin.palms[0].data(), skin.palms[1].data()) == 0 &&
+                nm_agent_hold_wound(actor, world.scene(), test.part, visible.data(), hit.normal.data(), 2.3f) == 0,
+            "Cannot start the wound reach during travel");
+    TravelResult result;
+    Vec pelvis{};
+    for (int i = 0; i < 100; ++i) {
+        step(world);
+        require(nm_agent_get_part_transform(actor, 0, pelvis.data(), nullptr) == 0,
+                "Cannot read the wounded runner's pelvis");
+        if (pelvis[2] >= .67f && nm_agent_is_balancing(actor) == 1) {
+            ++result.upright;
+            result.distance = std::max(result.distance, dot(sub(pelvis, start), forward));
+            Vec wound{}, palm{};
+            if (nm_agent_wound_state(actor, nullptr, nullptr, wound.data(), palm.data()) == 1) {
+                const float gap = length(sub(wound, palm));
+                result.closest = std::min(result.closest, gap);
+                result.gripping += gap <= .12f;
+            }
+        }
+    }
+    std::printf("Running %s shot at %.1f m/s: travelled %.2f m on the feet, %d upright ticks, "
+                "%d gripping ticks, closest palm %.3f m.\n", test.name, speed, result.distance, result.upright,
+                result.gripping, result.closest);
+    require(world.stop(actor_id), "Cannot remove the wounded runner");
+    return result;
+}
+
+void verify_travelling_wounds(World &world, const Rig &rig) {
+    const auto torso = travelling_wound(world, rig, cases[4], 3.4f);
+    const auto thigh = travelling_wound(world, rig, cases[0], 5.2f);
+    require(torso.distance > 2.0f && torso.upright >= 85 && torso.gripping >= 65 &&
+                thigh.distance > 1.45f && thigh.upright >= 80 && thigh.gripping >= 60,
+            "A wounded runner failed to step and hold the wound while upright");
+    constexpr Case rear{"upper back", 9, false, false, .025f, .10f, true};
+    const auto back = travelling_wound(world, rig, rear, 3.4f);
+    require(back.distance > 2.25f && back.upright >= 85 && back.closest < .33f,
+            "A running target failed to keep its feet or reach toward the upper back");
+
+    const auto pose = standing(rig, 0);
+    std::string error;
+    if (!world.start(actor_id, {rig.parents, rig.parts, rig.bind_frames}, pose, {}, 0,
+                     sr2::engine::Reaction::balance, error))
+        throw std::runtime_error(error);
+    auto *actor = world.actor(actor_id);
+    const auto hit = hit_surface(world, actor, cases[4], 0);
+    const Vec direction = mul(hit.normal, -1);
+    const Vec incoming{0, 3.4f, 0};
+    require(nm_agent_task_moving_shot(actor, world.scene(), "SHOTGUN_WEAPON", cases[4].part, hit.point.data(),
+                                      direction.data(), 180.f, 150.f, incoming.data()) == 0,
+            "A heavy shot incorrectly used the travelling balance reaction");
+    require(world.stop(actor_id), "Cannot remove the heavy shot fixture");
+}
 } // namespace
 
 void verify_wound_contacts(sr2::engine::World &world, const sr2::pose::Rig &rig) {
@@ -607,6 +694,7 @@ void verify_wound_contacts(sr2::engine::World &world, const sr2::pose::Rig &rig)
                 percentile(turned.angles, 50) < 22.f && percentile(turned.heights, 50) > .76f,
             "The balanced character did not turn to face the target and present the prop in front");
     verify_prop_roll(world,rig);
+    verify_travelling_wounds(world, rig);
     require(!nm_world_set_mesh(world.scene(), road, nullptr, 0, nullptr, 0, nullptr),
             "Cannot remove wound-test terrain");
 }

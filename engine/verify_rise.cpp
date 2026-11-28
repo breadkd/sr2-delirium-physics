@@ -1,5 +1,7 @@
 #include "delirium_world.hpp"
 #include "rig.hpp"
+#include "../pose/ground_rise.hpp"
+#include "../pose/supported_stance.hpp"
 #include "../host/player_contact.hpp"
 
 #include <algorithm>
@@ -144,7 +146,8 @@ Pose blend(const Rig& r, const Pose& a, const Pose& b, float u) {
     return out;
 }
 enum class Placement { upright, prone, supine, side };
-void run(World& w, const Rig& r, Placement placement, float yaw, float slope, bool shove, bool drop) {
+void run(World& w, const Rig& r, Placement placement, float yaw, float slope, bool shove, bool drop,
+         const NmVehicleExits* clips = nullptr) {
     floor(w, slope, true);
     Pose upright = stance(r, yaw, false, slope), crouch = stance(r, yaw, true, slope), start = upright;
     if (placement != Placement::upright) {
@@ -186,21 +189,54 @@ void run(World& w, const Rig& r, Placement placement, float yaw, float slope, bo
         return;
     }
     const auto initial = simulated(w, r);
+    sr2::pose::GroundRise motion;
+    auto authored = initial;
+    Pose standing_goal, standing_start;
+    int standing_step = -1;
+    if (clips) {
+        require(motion.begin(clips,r,initial,w.scene()) && motion.sample(r,0.f,authored) && authored==initial,
+                "The GTA IV get-up did not start at the actual fallen pose");
+        std::printf("GTA IV authored ground rise %s from placement %d, %.2f s.\n",
+                    motion.on_back() ? "back" : "front", int(placement), motion.duration());
+    }
     const float lay_hip = s.hip_height;
     require(s.grounded && !s.upright && s.hip_height < .4f, "Get-up control did not start on the ground");
     require(nm_agent_resume_standing(a, w.scene()) == 0,
             "A prone body was allowed to clear its previous failure");
-    if (!w.begin_rise(actor_id, error))
+    if (!w.begin_rise(actor_id, error, clips!=nullptr))
         throw std::runtime_error(error);
     bool has_mid = false, hand_or_knee = false, shoved = false, was_knocked = false, retried = false;
     float max_step = 0, lowest = 1000.f;
     int ready = -1, first_balance = -1;
+    int low_crossing = -1, high_crossing = -1, hand_steps = 0, longest_hand = 0;
+    float highest_braced = 0.f;
     Vec prev{};
     nm_agent_get_part_transform(a, 0, prev.data(), nullptr);
     for (int i = 0; i < 420; i++) {
-        const auto target =
-            i < 60 ? blend(r, initial, crouch, i / 60.f) : blend(r, crouch, upright, (i - 60) / 60.f);
-        if (!w.rise_target(actor_id, target, error))
+        if (clips && standing_step < 0) {
+            require(motion.sample(r,i/60.f,authored), "Lost the GTA IV ground clip");
+            for (std::size_t bone=0; bone<r.parents.size(); ++bone) {
+                const int parent=r.parents[bone];
+                if (parent<0) continue;
+                const auto span=[&](const Pose& f) { return length(sub(read3(&f[7*bone]),read3(&f[7*parent]))); };
+                require(std::abs(span(authored)-span(r.bind_frames))<.001f, "Ground recovery stretched an SR2 limb");
+            }
+        }
+        if (clips && standing_step < 0 && s.grounded && s.hip_height > .45f && s.torso_up > .2f &&
+            (i / 60.f >= motion.duration() || (motion.push_complete() && s.over_feet))) {
+            standing_start = authored;
+            standing_goal.resize(authored.size());
+            require(motion.sample(r, motion.duration(), authored) &&
+                    sr2::pose::supported_stance(r, authored, s.ground, s.forward, standing_goal),
+                    "Cannot place the end of the ground clip over the supporting feet");
+            standing_step = i;
+        }
+        if (standing_step >= 0)
+            authored = blend(r, standing_start, standing_goal, (i - standing_step) / 24.f);
+        const auto target = clips ? authored :
+            (i < 60 ? blend(r, initial, crouch, i / 60.f) : blend(r, crouch, upright, (i - 60) / 60.f));
+        if (!w.rise_target(actor_id, target, error, !clips || standing_step >= 0 || i / 60.f >= motion.duration(),
+                           motion.hand_load()))
             throw std::runtime_error(error);
         if (drop && i == 45) {
             floor(w, slope, false);
@@ -232,6 +268,16 @@ void run(World& w, const Rig& r, Placement placement, float yaw, float slope, bo
         lowest = std::min(lowest, p[2] - slope * p[0]);
         if (s.hip_height > .32f && s.hip_height < .73f)
             has_mid = true;
+        if (low_crossing < 0 && s.hip_height >= .28f) low_crossing = i;
+        if (high_crossing < 0 && s.hip_height >= .80f) high_crossing = i;
+        if (clips && s.hip_height > lay_hip+.045f && s.hip_height < .85f) {
+            const bool palm_load = ((nm_agent_get_part_contact(a,16) | nm_agent_get_part_contact(a,20)) & 0x0c) != 0;
+            hand_steps = palm_load ? hand_steps+1 : 0;
+            longest_hand = std::max(longest_hand,hand_steps);
+            if (palm_load) highest_braced = std::max(highest_braced,s.hip_height);
+        } else {
+            hand_steps = 0;
+        }
         if (s.hip_height < .55f)
             for (int k : {2, 5, 16, 20})
                 hand_or_knee |= (nm_agent_get_part_contact(a, k) & 0x0c) != 0;
@@ -259,6 +305,18 @@ void run(World& w, const Rig& r, Placement placement, float yaw, float slope, bo
                 int(placement), slope, lay_hip, s.hip_height, s.head_height, s.foot_height[0], s.foot_height[1],
                 s.torso_up, s.supported, max_step, has_mid, hand_or_knee, shoved, was_knocked, first_balance,
                 ready);
+    if (clips) {
+        std::printf("Loaded palm during lift: %d consecutive steps, highest supported pelvis %.3f m, 0.28 to 0.80 m in %.2f s.\n",
+                    longest_hand,highest_braced,(high_crossing-low_crossing)/60.f);
+        require(longest_hand >= 6 && highest_braced > .32f,
+                "The character rose without keeping a hand in contact during the push");
+        require(low_crossing >= 0 && high_crossing - low_crossing >= 36,
+                "The pelvis jumped from seated to standing height");
+        std::printf("Weight over feet at %.2f s, independently standing %.2f s later.\n",
+                    standing_step / 60.f, (ready - standing_step) / 60.f);
+        require(standing_step >= 0 && ready >= standing_step && ready - standing_step <= 54,
+                "A character with the weight back on their feet was left recovering");
+    }
     require(ready >= 0 && s.supported && s.stable && s.hip_height > .70f && s.head_height > 1.3f &&
                 first_balance >= 0 && ready - first_balance >= 12,
             "The dynamic body did not reach independent supported standing");
@@ -270,11 +328,18 @@ void run(World& w, const Rig& r, Placement placement, float yaw, float slope, bo
 }
 } // namespace
 
-void verify_physical_rise(World& w, const Rig& rig) {
+void verify_physical_rise(World& w, const Rig& rig, std::filesystem::path gta) {
     run(w, rig, Placement::upright, 0, 0, false, false);
     run(w, rig, Placement::prone, .4f, 0, false, false);
     run(w, rig, Placement::supine, -.85f, 0, false, false);
     run(w, rig, Placement::side, 1.1f, .085f, true, false);
     run(w, rig, Placement::prone, .7f, 0, false, true);
+    if (std::filesystem::is_directory(gta)) gta /= L"GTAIV.exe";
+    const auto path=gta.u8string();
+    std::unique_ptr<NmVehicleExits,decltype(&nm_vehicle_exits_destroy)> clips(
+        nm_vehicle_exits_open(reinterpret_cast<const char*>(path.c_str())), nm_vehicle_exits_destroy);
+    require(bool(clips), "Could not read the installed ground-recovery assets");
+    run(w, rig, Placement::prone, .9f, 0, false, false, clips.get());
+    run(w, rig, Placement::supine, -1.4f, 0, false, false, clips.get());
     floor(w, 0, false);
 }
