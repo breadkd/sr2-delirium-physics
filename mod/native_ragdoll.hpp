@@ -54,6 +54,7 @@ bool can_hold_pose(Object human) noexcept;
 Object human_for_owner(std::uint32_t owner) noexcept;
 bool request_native_ragdoll(Object human, int duration_ms) noexcept;
 bool request_hit_ragdoll(Object human, int duration_ms) noexcept;
+int tase_remaining_ms(const Ragdoll& doll) noexcept;
 void keep_knockdown_for(Object human, int duration_ms) noexcept;
 std::uint32_t request_player_ragdoll() noexcept;
 float health_fraction(const Ragdoll& doll) noexcept;
