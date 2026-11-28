@@ -88,6 +88,9 @@ struct Slot {
     RecoveryTiming recovery;
     bool observed_recovery{}, reported_wait{};
     float trunk_speed{}, trunk_spin{};
+    std::optional<unsigned> taser_buckle_at;
+    unsigned taser_fall_until{};
+    int taser_native_ms{};
     int head_bone{-1};
     WoundMark wound_mark;
     WoundReach wound_reach;
@@ -141,6 +144,113 @@ void end_bump_lean(Slot& slot) noexcept {
     if (!slot.bump_lean_ticks) return;
     bump_response::end_lean(solver->actor(slot.instance.owner), solver->scene());
     slot.bump_lean_ticks.reset();
+}
+
+bool sync_taser(Slot& slot, float seconds) noexcept {
+    constexpr int sustained_stun_ms = 700;
+    const auto owner = slot.instance.owner;
+    auto* actor = solver->actor(owner);
+    const auto* scene = solver->scene();
+    const bool was_tased = nm_agent_is_tased(actor) == 1;
+    const bool interrupted = slot.dead || slot.on_fire || slot.in_water;
+    const int remaining = interrupted ? 0 : native::tase_remaining_ms(slot.instance);
+    const bool falling = slot.taser_buckle_at || slot.steps < slot.taser_fall_until;
+    if (remaining == 0) {
+        const int stun_ms = slot.taser_native_ms;
+        slot.taser_native_ms = 0;
+        const bool cancel_tremor = interrupted || slot.car_bailout || slot.wall_press.vehicle;
+        if (stun_ms) {
+            note("Delirium taser current ended", slot,
+                 nm_agent_is_balancing(actor) == 1 ? "balancing=1" : "balancing=0");
+            // Follow a short hit with softer contractions as the legs give way.
+            // The solver times these separately from SR2's stun countdown.
+            constexpr char tremor[] = "electrocute start=true stunMag=0.93 initialMult=1.08 stunInterval=0.122 "
+                                      "directionRandomness=0.24 applyStiffness=false phasedLegs=false "
+                                      "airborneMult=0.50 movingMult=0.55 movingThresh=0.58";
+            if (stun_ms < sustained_stun_ms && falling && !cancel_tremor &&
+                nm_agent_tase(actor, scene, .65f) == 0 && nm_msg_send_text(actor, scene, tremor) >= 0) {
+                note("Delirium taser tremor during the buckle", slot);
+                return true;
+            }
+        }
+        if (stun_ms || (was_tased && cancel_tremor)) {
+            nm_agent_tase(actor, scene, 0.f);
+            return false;
+        }
+        return was_tased;
+    }
+    const bool started = slot.taser_native_ms == 0;
+    slot.taser_native_ms = std::max(slot.taser_native_ms, remaining);
+    if (started) {
+        end_bump_lean(slot);
+        door_grip::interrupt(*solver, owner, "taser");
+        slot.recovery = {};
+        // New upright ragdolls already balance. An existing one can join in
+        // if it has its feet under it when the current starts.
+        engine::RiseState state{};
+        if (!falling && !slot.wall_press.vehicle && nm_agent_is_balancing(actor) != 1 &&
+            solver->rise_state(owner, state) && state.supported && state.upright)
+            nm_agent_task_balance(actor, scene, nullptr, nullptr);
+        if (!falling && nm_agent_is_balancing(actor) == 1) {
+            // A sustained hit leaves more time to fight for balance before the knees give.
+            slot.taser_buckle_at = slot.steps + (remaining >= sustained_stun_ms ? 48u : 26u);
+        }
+    }
+    // Refresh without restarting the pulses. Keep the current alive through
+    // this batch of fixed steps until SR2's countdown ends.
+    const float current = std::max(remaining * .001f, seconds + 2.f / 60.f);
+    if (nm_agent_tase(actor, scene, current) < 0) {
+        note("Delirium taser reaction failed", slot);
+    } else if (started || !was_tased) {
+        // Give each stronger pulse time to move the shoulders and legs.
+        // Back off when the body's already moving so the pulses don't propel it.
+        constexpr char jolts[] = "electrocute start=true stunMag=1.24 initialMult=1.42 largeMult=1.23 "
+                                 "largeMinTime=0.27 largeMaxTime=0.56 stunInterval=0.11 directionRandomness=0.24 "
+                                 "applyStiffness=false phasedLegs=true airborneMult=0.58 "
+                                 "movingMult=0.60 movingThresh=0.62";
+        if (nm_msg_send_text(actor, scene, jolts) < 0) {
+            nm_agent_tase(actor, scene, 0.f);
+            nm_agent_tase(actor, scene, current);
+            note("Delirium used the default taser jolts", slot);
+        }
+        char detail[80];
+        std::snprintf(detail, sizeof(detail), "player=%d remaining_ms=%d balancing=%d", local_player(slot.instance),
+                      remaining, nm_agent_is_balancing(actor));
+        note("Delirium taser reaction", slot, detail);
+    }
+    return true;
+}
+
+bool update_taser_fall(Slot& slot) noexcept {
+    if (!slot.taser_buckle_at && !slot.taser_fall_until) return false;
+    if (slot.dead || slot.on_fire || slot.in_water || slot.wall_press.vehicle || slot.car_bailout) {
+        if (slot.steps < slot.taser_fall_until)
+            nm_msg_send_text(solver->actor(slot.instance.owner), solver->scene(), "staggerFall start=false");
+        slot.taser_buckle_at.reset();
+        slot.taser_fall_until = 0;
+        return false;
+    }
+    if (slot.taser_buckle_at) {
+        if (slot.steps < *slot.taser_buckle_at) return true;
+        slot.taser_buckle_at.reset();
+        auto* actor = solver->actor(slot.instance.owner);
+        if (nm_agent_is_balancing(actor) != 1) return false;
+        // Wind the leg strength down while the torso folds forward. The
+        // solver carries the weight through the feet and the landing contacts.
+        constexpr char stagger[] =
+            "staggerFall start=true timeAtStartValues=0.08 rampTimeFromStartValues=0.55 "
+            "armStiffnessStart=8 armStiffness=6 spineStiffnessStart=10 spineStiffness=6 "
+            "lowerBodyStiffness=11 lowerBodyStiffnessEnd=2 timeStartEnd=0.10 rampTimeToEndValues=1.45 "
+            "stepsTillStartEnd=3 staggerStepProb=0 alwaysBendForwards=true hipBendMult=1.05 spineBendMult=0.8 "
+            "useHeadLook=false useBodyTurn=false";
+        if (nm_msg_send_text(actor, solver->scene(), stagger) < 0) return false;
+        slot.taser_fall_until = slot.steps + 132;
+        slot.recovery = {};
+        note("Delirium taser balance giving way", slot);
+    }
+    if (slot.steps < slot.taser_fall_until) return true;
+    slot.taser_fall_until = 0;
+    return false;
 }
 
 void report_vehicle_contact(Slot& slot) noexcept {
@@ -1144,6 +1254,7 @@ void track_recovery_timing(Slot& slot, unsigned ticks) noexcept {
     if (!ticks || slot.dead || slot.in_water || slot.on_fire || !native::recovery_actor(slot.instance.human))
         return;
     auto* actor = solver->actor(slot.instance.owner);
+    if (nm_agent_is_tased(actor) == 1) return;
     slot.trunk_speed = slot.trunk_spin = 0.f;
     for (int part : {0, 10}) {
         Vec linear{}, angular{};
@@ -1405,8 +1516,10 @@ void before_havok(float seconds) noexcept {
         for (auto& slot : slots) {
             if (!slot.controlled) continue;
             const auto& doll = slot.instance;
-            const bool free_arms = !slot.dead && !slot.on_fire && !slot.in_water && !slot.wall_press.vehicle &&
-                                   !door_grip::attached(doll.owner);
+            const bool tased = sync_taser(slot, seconds);
+            const bool taser_fall = update_taser_fall(slot);
+            const bool free_arms = !tased && !taser_fall && !slot.dead && !slot.on_fire && !slot.in_water &&
+                                   !slot.wall_press.vehicle && !door_grip::attached(doll.owner);
             const bool want_aim = free_arms && native::can_hold_pose(doll.human);
             armed_response::prepare(slot.armed, *solver, doll, want_aim);
         }
@@ -1486,7 +1599,11 @@ native::GetupDecision on_native_getup(std::byte* human) noexcept {
         return GetupDecision::stock;
     auto* actor = solver->actor(slot->instance.owner);
     if (slot->bump_lean_ticks || slot->wall_press.vehicle || door_grip::attached(slot->instance.owner) ||
-        nm_agent_wound_state(actor, nullptr, nullptr, nullptr, nullptr) == 1)
+        nm_agent_is_tased(actor) == 1 || nm_agent_wound_state(actor, nullptr, nullptr, nullptr, nullptr) == 1)
+        return GetupDecision::defer;
+    if (slot->taser_buckle_at ||
+        (slot->steps < slot->taser_fall_until &&
+         (!slot->recovery.ready() || slot->recovery.posture != RecoveryTiming::Posture::down)))
         return GetupDecision::defer;
     if (!slot->observed_recovery) return GetupDecision::stock;
     if (!slot->recovery.ready()) {

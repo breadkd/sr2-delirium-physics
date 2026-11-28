@@ -22,6 +22,19 @@ int rig_index(Object human) noexcept {
     auto* handle = member<Object>(human, 0x5e0);
     return handle ? read<int>(handle) : -1;
 }
+constexpr unsigned knockdown_timer_offset = 0xae8;
+int timer_remaining_ms(Object timer) noexcept {
+    const auto remaining_time = address(0xbdd260);
+    int remaining;
+    // clang-format off
+    __asm {
+        mov eax, timer
+        call remaining_time
+        mov remaining, eax
+    }
+    // clang-format on
+    return remaining;
+}
 } // namespace
 
 void use_image(Object image) noexcept { image_base = image; }
@@ -329,25 +342,27 @@ bool request_hit_ragdoll(Object human, int duration_ms) noexcept {
     return npc(human) && request_on_foot_ragdoll(human, duration_ms);
 }
 
+int tase_remaining_ms(const Ragdoll& doll) noexcept {
+    // SR2's stun hit uses convulsion mode (2) with the native knockdown timer.
+    if (!doll.human || member<unsigned char>(doll.human, 0x595) != 2)
+        return 0;
+    const auto timer = doll.human + knockdown_timer_offset;
+    return read<int>(timer) < 0 ? 0 : std::max(0, timer_remaining_ms(timer));
+}
+
 void keep_knockdown_for(Object human, int duration_ms) noexcept {
     // State 7/0x11 is the ordinary knockdown, before the get-up animation.
     // As in human_apply_hit at 0x9ac68c, extend its ordinary recovery clock.
     // SR2 separately manages emergencies, mission transitions and slot eviction.
     if (!can_hold_pose(human) || member<unsigned char>(human, 0x591) != 7 ||
-        member<unsigned char>(human, 0x592) != 0x11 || member<unsigned char>(human, 0x595) != 1 ||
-        member<int>(human, 0xae8) < 0)
+        member<unsigned char>(human, 0x592) != 0x11 || member<unsigned char>(human, 0x595) != 1)
         return;
-    const auto timer = human + 0xae8;
-    const auto remaining_time = address(0xbdd260);
+    const auto timer = human + knockdown_timer_offset;
+    if (read<int>(timer) < 0)
+        return;
     const auto set_time = address(0xbdd100);
-    int remaining;
     // clang-format off
-    __asm {
-        mov eax, timer
-        call remaining_time
-        mov remaining, eax
-    }
-    if (remaining < duration_ms) {
+    if (timer_remaining_ms(timer) < duration_ms) {
         __asm {
             mov ecx, timer
             mov eax, duration_ms
