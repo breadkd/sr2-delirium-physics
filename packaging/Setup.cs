@@ -14,8 +14,8 @@ using System.Windows.Forms;
 [assembly: AssemblyTitle("Delirium Physics for Saints Row 2")]
 [assembly: AssemblyProduct("Delirium Physics for Saints Row 2")]
 [assembly: AssemblyDescription("Windows installer for the Saints Row 2 single-player mod")]
-[assembly: AssemblyVersion("0.7.0.0")]
-[assembly: AssemblyFileVersion("0.7.0.0")]
+[assembly: AssemblyVersion("0.8.0.0")]
+[assembly: AssemblyFileVersion("0.8.0.0")]
 
 namespace SR2Delirium.Setup
 {
