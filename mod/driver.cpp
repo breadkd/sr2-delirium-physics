@@ -7,10 +7,11 @@
 #include "impact_context.hpp"
 #include "ragdoll_button.hpp"
 #include "native_ragdoll.hpp"
+#include "player_bailout.hpp"
+#include "bailout_camera.hpp"
+#include "player_contact.hpp"
 #include "ragdoll_host.hpp"
-#include "recovery_blend.hpp"
-#include "standing_handoff.hpp"
-#include "supported_stance.hpp"
+#include "recovery_timing.hpp"
 #include "world_collision.hpp"
 #include "vehicle_contacts.hpp"
 #include "render_pose.hpp"
@@ -54,17 +55,23 @@ struct WoundReach {
     int hand{-1};
     Vec offset{};
 };
-enum class RisePhase { none, awaiting_clip, lifting, interrupted };
 struct Slot {
     Ragdoll instance{};
     std::array<Proxy, 11> proxies{};
     Vec previous_pelvis{};
     int pelvis_body{-1};
-    bool controlled{}, dead{}, in_water{}, high_fall{}, on_fire{};
+    bool controlled{}, dead{}, in_water{}, high_fall{}, on_fire{}, car_bailout{}, reported_bailout_roll{};
+    std::uint32_t departure_vehicle{};
+    float door_contact_seconds{};
     bool skip_initial_player_contact{};
     std::optional<unsigned> bump_lean_ticks;
     unsigned floor_corrections{};
+    bool reported_wall_correction{};
     bool reported_chassis{}, reported_wheel_ray{}, reported_wheel_cast{};
+    float fast_chassis_seconds{};
+    VehicleWallPress wall_press{};
+    float wall_impact_seconds{};
+    unsigned wall_press_ticks{};
     unsigned steps{}, rendered{}, wound_ticks{};
     float retry_after{};
     float contact_log_delay{};
@@ -78,12 +85,10 @@ struct Slot {
     std::vector<float> displayed_pose;
     Vec displayed_offset{};
     float seconds_since_draw{};
-    RisePhase rise = RisePhase::none;
-    bool entered_getup{}, clip_completed{};
-    unsigned rise_targets{};
-    float rise_seconds{}, reaction_seconds{}, stance_started = -1.f;
-    std::vector<float> rise_clip, standing_clip, supported_goal;
-    std::array<int, 3> rise_landmarks{-1, -1, -1};
+    RecoveryTiming recovery;
+    bool observed_recovery{}, reported_wait{};
+    float trunk_speed{}, trunk_spin{};
+    int head_bone{-1};
     WoundMark wound_mark;
     WoundReach wound_reach;
     armed_response::Response armed;
@@ -93,6 +98,7 @@ constexpr std::array<int, 21> source_part{0,  1,  2,  2,  4,  5,  5,  9,  9,  9,
 
 std::array<Slot, 12> slots;
 std::unique_ptr<engine::World> solver;
+std::unique_ptr<NmVehicleExits, decltype(&nm_vehicle_exits_destroy)> game_clips{nullptr,nm_vehicle_exits_destroy};
 WorldCollision contacts;
 HMODULE game_image;
 bool stopped;
@@ -115,6 +121,7 @@ struct PendingHits {
     bool native_started{};
     bool requested{};
     float elapsed{};
+    Vec incoming{};
 };
 std::map<std::uint32_t, PendingHits> hits_by_owner;
 
@@ -140,6 +147,9 @@ void report_vehicle_contact(Slot& slot) noexcept {
     vehicle_contacts::Report r{};
     if (!vehicle_contacts::take_report(slot.instance.owner, r))
         return;
+    // Havok may write several more limb velocities while dispatching one hit.
+    if (r.chassis_speed_mps > engine::car_contact_speed_limit)
+        slot.fast_chassis_seconds = .10f;
     if ((!r.chassis || slot.reported_chassis) && (!r.wheel_rays || slot.reported_wheel_ray) &&
         (!r.wheel_casts || slot.reported_wheel_cast))
         return;
@@ -173,8 +183,8 @@ void forget(Slot& slot, bool restore) noexcept {
     slot = {};
 }
 
-Slot* living_physics_npc(Object human) noexcept {
-    if (stopped || !solver || !native::npc(human))
+Slot* recovering_actor(Object human) noexcept {
+    if (stopped || !solver || !native::recovery_actor(human))
         return nullptr;
     for (unsigned i = 0; i < slots.size(); ++i) {
         auto& slot = slots[i];
@@ -185,33 +195,14 @@ Slot* living_physics_npc(Object human) noexcept {
     return nullptr;
 }
 
-void report_rise(const char* event, const Slot& slot, const engine::RiseState& state) noexcept {
-    char detail[230];
-    std::snprintf(detail, sizeof(detail),
-                  "time_s=%.2f targets=%u hip_m=%.3f head_m=%.3f feet_m=%.3f/%.3f torso_up=%.3f speed_m_s=%.3f supported=%d ready=%d clip_done=%d standing_goal=%d",
-                  slot.rise_seconds, slot.rise_targets, state.hip_height, state.head_height,
-                  state.foot_height[0], state.foot_height[1], state.torso_up, state.speed,
-                  int(state.supported), int(state.ready), int(slot.clip_completed), int(slot.stance_started >= 0.f));
-    note(event, slot, detail);
-}
-
-void interrupt_rise(Slot& slot, const char* reason) {
-    if (slot.rise == RisePhase::none)
-        return;
-    solver->cancel_rise(slot.instance.owner);
-    slot.rise = native::getting_up(slot.instance.human) ? RisePhase::interrupted : RisePhase::none;
-    slot.reaction_seconds = 0.f;
-    slot.stance_started = -1.f;
-    note("Delirium physical get-up interrupted", slot, reason);
-}
 void stop_driver(const char* reason) noexcept {
     stopped = true;
+    bailout_camera::reset();
+    player_bailout::clear();
     armed_world_ready.store(false, std::memory_order_relaxed);
     host_log(reason);
     armed_native::clear();
-    standing_handoff::clear();
     for (unsigned i = 0; i < slots.size(); ++i) {
-        recovery_blend::forget(i);
         forget(slots[i], same_instance(active_slot(i), slots[i].instance));
     }
 }
@@ -244,7 +235,8 @@ void set_part_velocity(NmAgent* actor, int part, const Frame& frame, Vec velocit
         throw std::runtime_error("Delirium rejected the incoming body velocity");
 }
 
-void sample_pose(Slot& slot, NmAgent* actor, bool check_floor);
+void sample_pose(Slot& slot, NmAgent* actor, bool check_world);
+void update_vehicle_press(Slot& slot, NmAgent* actor);
 
 void poll_ragdoll_button(float seconds) noexcept {
     if (ragdoll_button.owner) {
@@ -271,6 +263,46 @@ void poll_ragdoll_button(float seconds) noexcept {
             ragdoll_button.pending_seconds = 0.5f;
             host_log("Player ragdoll button pressed.");
         }
+    }
+}
+
+void inherit_bailout_motion(NmAgent* actor, const player_bailout::Departure& departure) {
+    if (departure.authored) {
+        // The two authored samples use the same car transform. Add the car's
+        // instantaneous rigid-body motion once, at each limb's actual location.
+        const auto spin=to_sdk_spin(departure.spin), pivot=to_sdk(departure.pivot);
+        for (int part=0;part<21;++part) {
+            const auto frame=part_frame(actor,part);
+            Vec v{}, w{};
+            if (nm_agent_get_part_velocity(actor,part,v.data(),w.data())<0)
+                throw std::runtime_error("Missing jump-out limb velocity");
+            const Vec r=subtract({frame[0],frame[1],frame[2]},pivot);
+            set_part_velocity(actor,part,frame,add(v,add(to_sdk(departure.velocity),cross(spin,r))),add(w,spin));
+        }
+        return;
+    }
+    // At this point the parts carry the velocities of the animated limbs. Replace
+    // their bulk translation with the door's release velocity, preserving their rotation.
+    Vec com{};
+    if (nm_agent_get_com(actor, nullptr, com.data()) < 0)
+        throw std::runtime_error("Could not measure the departing player's velocity");
+    std::array<Vec, 21> relative, spins;
+    float fastest = 0.f;
+    for (int part = 0; part < 21; ++part) {
+        Vec velocity{};
+        if (nm_agent_get_part_velocity(actor, part, velocity.data(), spins[part].data()) < 0)
+            throw std::runtime_error("Could not measure the animated limb velocities");
+        relative[part] = subtract(velocity, com);
+        fastest = std::max(fastest, player_contact::length(relative[part]));
+    }
+    // A reused animation sample can exaggerate the limbs' motion. Scaling all
+    // deviations together keeps their mass-weighted mean exactly zero.
+    const float scale = 7.f / std::max(7.f, fastest);
+    const Vec carry = to_sdk(departure.velocity);
+    for (int part = 0; part < 21; ++part) {
+        const float spin_scale = 14.f / std::max(14.f, player_contact::length(spins[part]));
+        set_part_velocity(actor, part, part_frame(actor, part), add(carry, player_contact::mul(relative[part], scale)),
+                          player_contact::mul(spins[part], spin_scale));
     }
 }
 
@@ -305,10 +337,11 @@ bool take(Slot& slot, std::string& error) {
     slot.pelvis_body = shape_for_part[0];
     slot.previous_pelvis = point(body_transform(doll.bodies[slot.pelvis_body]));
     slot.dead = native::dead(doll);
+    const auto departure = slot.dead ? std::nullopt : player_bailout::pending(doll, rig);
     auto reaction = engine::Reaction::catch_fall;
     if (slot.dead) {
         reaction = engine::Reaction::dead;
-    } else {
+    } else if (!departure) {
         // Start the Playroom's balancing task when a standing character loses control.
         // The same test applies to F10. A prone or airborne character braces for a fall.
         const auto head = std::find(rig.parts.begin(), rig.parts.end(), 12);
@@ -327,15 +360,11 @@ bool take(Slot& slot, std::string& error) {
         slot.rig = std::move(rig);
         slot.local_pose.resize(4 * slot.rig.names.size() + 3);
         slot.world_pose.resize(7 * slot.rig.names.size());
-        if (!slot.dead && native::npc(doll.human)) {
+        if (!slot.dead && native::recovery_actor(doll.human)) {
             slot.displayed_pose.resize(slot.world_pose.size());
-            slot.rise_clip.resize(frames.size());
-            const int parts[]{12, 3, 6}; // head and both feet
-            for (unsigned i = 0; i < slot.rise_landmarks.size(); ++i) {
-                const auto at = std::find(slot.rig.parts.begin(), slot.rig.parts.end(), parts[i]);
-                if (at != slot.rig.parts.end())
-                    slot.rise_landmarks[i] = static_cast<int>(at - slot.rig.parts.begin());
-            }
+            const auto head = std::find(slot.rig.parts.begin(), slot.rig.parts.end(), 12);
+            if (head != slot.rig.parts.end())
+                slot.head_bone = static_cast<int>(head - slot.rig.parts.begin());
         }
         slot.current.local_pose.resize(slot.local_pose.size());
         if (nm_agent_get_mode(actor) != NM_MODE_LEAD)
@@ -352,15 +381,37 @@ bool take(Slot& slot, std::string& error) {
             proxy.linear = linear_velocity(b);
             proxy.angular = angular_velocity(b);
         }
-        // Preserve gameplay impulses delivered between native ragdoll creation
-        // and the first physics step, including each limb's angular velocity.
-        for (int part = 0; part < 21; ++part) {
-            const int i = shape_for_part[source_part[part]];
-            auto f = part_frame(actor, part);
-            Vec speed = to_sdk(slot.proxies[i].linear), spin = to_sdk_spin(slot.proxies[i].angular);
-            const Vec centre = to_sdk(center_of_mass(doll.bodies[i]));
-            const Vec delta = subtract({f[0], f[1], f[2]}, centre);
-            set_part_velocity(actor, part, f, add(speed, cross(spin, delta)), spin);
+        if (departure) {
+            if (!departure->pose.empty() && !solver->take_animation(doll.owner, departure->pose,
+                    departure->previous_pose, departure->pose_interval, error))
+                throw std::runtime_error(error);
+            inherit_bailout_motion(actor, *departure);
+            // GTA IV's task captures the pelvis velocity at entry. Start it after
+            // the door handoff so its delayed roll follows the actual exit direction.
+            if (nm_agent_task_jump_roll(actor, solver->scene()) < 0)
+                throw std::runtime_error("Delirium rejected the road-vehicle jump roll");
+            slot.departure_vehicle = departure->vehicle;
+            slot.door_contact_seconds = .55f;
+            slot.previous_pelvis = point(compose(native_transform(part_frame(actor, 0)),
+                                                  slot.proxies[slot.pelvis_body].offset));
+        } else {
+            // Ordinary takeovers inherit the game's impact at each proxy's centre of mass.
+            const auto pelvis_velocity = slot.proxies[slot.pelvis_body].linear;
+            float scale = 1.f;
+            if (contacts.fast_vehicle_at_impact(slot.previous_pelvis, pelvis_velocity, engine::car_contact_speed_limit)) {
+                scale = engine::car_contact_speed_limit / player_contact::length(pelvis_velocity);
+                note("Delirium limited the inherited fast chassis impact", slot);
+            }
+            for (int part = 0; part < 21; ++part) {
+                const int i = shape_for_part[source_part[part]];
+                auto f = part_frame(actor, part);
+                Vec speed = to_sdk(slot.proxies[i].linear), spin = to_sdk_spin(slot.proxies[i].angular);
+                const Vec centre = to_sdk(center_of_mass(doll.bodies[i]));
+                const Vec delta = subtract({f[0], f[1], f[2]}, centre);
+                set_part_velocity(actor, part, f, player_contact::mul(add(speed, cross(spin, delta)), scale),
+                                  player_contact::mul(spin, scale));
+            }
+            if (!local_player(doll)) update_vehicle_press(slot, actor);
         }
         // Changing motion type can refresh existing Havok contacts immediately.
         // Publish ownership first. The vehicle filter additionally requires type 6.
@@ -376,6 +427,8 @@ bool take(Slot& slot, std::string& error) {
         sample_pose(slot, actor, false);
         slot.previous = slot.current;
     } catch (...) {
+        slot.wall_press = {};
+        slot.wall_impact_seconds = 0.f;
         hit_events::detach(doll);
         for (std::size_t i = 0; i < slot.proxies.size(); ++i) {
             auto body = doll.bodies[i];
@@ -386,11 +439,33 @@ bool take(Slot& slot, std::string& error) {
         throw;
     }
     slot.controlled = true;
+    if (departure) {
+        slot.car_bailout = true;
+        if (departure->authored) {
+            constexpr const char* groups[]={"std","low","van","truck"};
+            char text[168];
+            std::snprintf(text,sizeof(text),"veh@%s/jump_out_%s clip_s=%.3f skin_draws=%u",
+                          groups[departure->variant/2],departure->variant%2 ? "ps" : "ds",
+                          departure->clip_seconds,departure->draws);
+            note("GTA IV animated door handoff",slot,text);
+        }
+        Vec velocity{};
+        if (nm_agent_get_com(actor, nullptr, velocity.data()) == 0) {
+            char detail[168];
+            std::snprintf(detail, sizeof(detail), "vehicle=%08X release_m_s=(%.2f,%.2f,%.2f) body_m_s=(%.2f,%.2f,%.2f) pose_ms=%.1f catching=%d",
+                          departure->vehicle, departure->velocity[0], departure->velocity[1], departure->velocity[2],
+                          velocity[0], velocity[2], velocity[1], 1000.f * departure->pose_interval,
+                          nm_agent_is_catching_fall(actor));
+            note("Delirium player car bailout", slot, detail);
+        }
+        player_bailout::clear();
+    }
     if (doll.owner == ragdoll_button.owner) {
         ragdoll_button.owner = 0;
         note("Player ragdoll button activated", slot);
     }
     const char* task = slot.dead                               ? "LEAD proxies=11 dead"
+                       : slot.car_bailout                      ? "LEAD proxies=11 alive task=NMJumpRollFromRoadVehicle"
                        : reaction == engine::Reaction::balance ? "LEAD proxies=11 alive task=balance"
                                                                : "LEAD proxies=11 alive task=catchFall";
     note("Delirium takeover", slot, task);
@@ -425,7 +500,11 @@ void read_game_impulses(Slot& slot) {
             throw std::runtime_error("SR2 supplied an invalid limb velocity");
         all_zero &= velocities[i] == Vec{} && spins[i] == Vec{};
     }
-    for (int i = 0; !all_zero && i < 11; ++i) {
+    // The initial chassis damage can still write raw velocities after Havok
+    // has handed this contact to Delirium. The squeeze already supplies its
+    // own load. Keep explicit weapon/prop impulses above and discard the
+    // duplicate chassis velocities, including those arriving one frame late.
+    for (int i = 0; !all_zero && slot.wall_impact_seconds <= 0.f && i < 11; ++i) {
         const auto& proxy = slot.proxies[i];
         const auto v = to_sdk(subtract(velocities[i], proxy.linear));
         const auto w = to_sdk_spin(subtract(spins[i], proxy.angular));
@@ -445,7 +524,16 @@ void read_game_impulses(Slot& slot) {
             Vec current{}, spin{};
             if (nm_agent_get_part_velocity(actor, part, current.data(), spin.data()) < 0)
                 throw std::runtime_error("Could not read solver velocity");
-            set_part_velocity(actor, part, f, add(current, add(v, cross(w, offset))), add(spin, w));
+            auto next = add(current, add(v, cross(w, offset)));
+            if (slot.fast_chassis_seconds > 0.f) {
+                // The solver already handles the chassis contact. Restrict the
+                // additional native change without braking motion already in flight.
+                const float limit = std::max(engine::car_contact_speed_limit, player_contact::length(current));
+                const float speed = player_contact::length(next);
+                if (speed > limit)
+                    next = player_contact::mul(next, limit / speed);
+            }
+            set_part_velocity(actor, part, f, next, add(spin, w));
         }
         largest_change = std::max(largest_change, std::hypot(v[0], v[1], v[2]));
         ++changed_bodies;
@@ -460,7 +548,7 @@ void read_game_impulses(Slot& slot) {
     const bool burning_now = !now_dead && native::burning(slot.instance);
     if (now_dead || burning_now) end_bump_lean(slot);
     if (burning_now && !slot.on_fire) {
-        interrupt_rise(slot, "fire");
+        slot.recovery = {};
         door_grip::interrupt(*solver, slot.instance.owner, "fire");
         if (nm_agent_task_on_fire(actor, solver->scene(), health) < 0)
             throw std::runtime_error("Delirium rejected the fire reaction");
@@ -471,7 +559,7 @@ void read_game_impulses(Slot& slot) {
     }
     slot.on_fire = burning_now;
     if (!slot.dead && now_dead) {
-        interrupt_rise(slot, "death");
+        slot.recovery = {};
         door_grip::interrupt(*solver, slot.instance.owner, "death");
         std::string error;
         if (!solver->react(slot.instance.owner, engine::Reaction::dead, error))
@@ -537,10 +625,74 @@ std::optional<SurfacePoint> sample_wound_pose(Slot& slot, NmAgent* actor) {
     return wound_surface(slot.wound_mark, slot.wound_frames);
 }
 
+void update_vehicle_press(Slot& slot, NmAgent* actor) {
+    VehicleWallPress press{};
+    Vec hips{}, chest{};
+    const bool brace = !slot.dead && !slot.on_fire;
+    if (!slot.in_water && !slot.car_bailout && !door_grip::attached(slot.instance.owner) &&
+        nm_agent_get_part_transform(actor, 0, hips.data(), nullptr) >= 0 &&
+        nm_agent_get_part_transform(actor, 10, chest.data(), nullptr) >= 0)
+        press = contacts.vehicle_wall_press(game_image, hips, chest, slot.wall_press, brace);
+    if (!press.vehicle && !slot.wall_press.vehicle) return;
+    if (brace && press.vehicle && press.vehicle != slot.wall_press.vehicle && sample_current_frames(slot, slot.world_pose))
+        update_fitted_palms(actor, slot.rig, slot.world_pose);
+    if (nm_agent_vehicle_press(actor, solver->scene(), press.box, press.wall.data(), press.normal.data(), press.pressure,
+                               brace && press.vehicle && !press.withdrawing ? press.palms.data() : nullptr) < 0)
+        throw std::runtime_error("Delirium rejected the vehicle wall contact");
+    if (press.vehicle != slot.wall_press.vehicle) {
+        slot.wall_press_ticks = 0;
+        if (press.vehicle) {
+            // Lose collision energy at the instant the torso is caught. Leave
+            // room for a small slide and let the contact solve the rest.
+            for (int part = 0; part < 21; ++part) {
+                Vec velocity{}, spin{};
+                if (nm_agent_get_part_velocity(actor, part, velocity.data(), spin.data()) < 0)
+                    throw std::runtime_error("Could not measure the wall contact velocity");
+                const float axial = player_contact::dot(velocity, press.normal);
+                const auto tangent = subtract(velocity, player_contact::mul(press.normal, axial));
+                const auto slide = player_contact::mul(tangent, 1.6f / std::max(1.6f, player_contact::length(tangent)));
+                const auto incoming = add(slide, player_contact::mul(press.normal, std::clamp(axial, -2.4f, .65f)));
+                set_part_velocity(actor, part, part_frame(actor, part), incoming,
+                                  player_contact::mul(spin, 4.f / std::max(4.f, player_contact::length(spin))));
+            }
+            end_bump_lean(slot);
+        }
+        char detail[112];
+        std::snprintf(detail, sizeof(detail), "vehicle=%08X pressure=%.2f wall=(%.2f,%.2f,%.2f) hood_hits=%u",
+                      press.vehicle ? press.vehicle : slot.wall_press.vehicle, press.pressure,
+                      press.wall[0], press.wall[1], press.wall[2], press.hood_hits);
+        note(press.vehicle ? "Delirium chassis pressing NPC against a wall" : "Delirium released chassis wall pressure", slot, detail);
+    }
+    if (press.withdrawing && !slot.wall_press.withdrawing)
+        note("Delirium released hood brace as chassis backed away", slot);
+    if (press.vehicle) {
+        slot.recovery = {};
+        slot.wall_impact_seconds = .10f;
+    }
+    slot.wall_press = press;
+}
+
 void track_reaches() {
     for (auto& slot : slots) {
-        if (!slot.controlled || slot.dead) continue;
+        if (!slot.controlled) continue;
         auto* actor = solver->actor(slot.instance.owner);
+        if (!local_player(slot.instance)) update_vehicle_press(slot, actor);
+        if (slot.dead) continue;
+        if (slot.wall_press.vehicle && !slot.wall_press.withdrawing &&
+            (++slot.wall_press_ticks == 24 || slot.wall_press_ticks == 42) && sample_current_frames(slot, slot.world_pose)) {
+            const auto [left, right] = fitted_palms(slot.rig, slot.world_pose);
+            if (left && right) {
+                const auto& p = slot.wall_press.palms;
+                const auto a = subtract(*left, {p[0], p[1], p[2]});
+                const auto b = subtract(*right, {p[3], p[4], p[5]});
+                const auto left_height = vehicle_palm_height(game_image, slot.wall_press.vehicle, *left);
+                const auto right_height = vehicle_palm_height(game_image, slot.wall_press.vehicle, *right);
+                char detail[165];
+                std::snprintf(detail, sizeof(detail), "left_gap_m=%.3f right_gap_m=%.3f left_above_hood_m=%.3f right_above_hood_m=%.3f hood_hits=%u",
+                              player_contact::length(a), player_contact::length(b), left_height, right_height, slot.wall_press.hood_hits);
+                note("Delirium hood brace", slot, detail);
+            }
+        }
         // This callback runs once before every solver tick, including both
         // ticks in a 30 Hz game frame. Zero ends the lean before the next tick.
         if (slot.bump_lean_ticks) {
@@ -582,17 +734,18 @@ void track_reaches() {
             int hand = -1;
             if (nm_agent_wound_state(actor, nullptr, &hand, at.data(), palm.data()) == 1) {
                 const auto gap = subtract(palm, at);
-                char detail[96];
-                std::snprintf(detail, sizeof(detail), "solver_ticks=%u hand=%d palm_gap_m=%.3f",
-                              slot.wound_ticks, hand, std::hypot(gap[0], gap[1], gap[2]));
+                char detail[114];
+                std::snprintf(detail, sizeof(detail), "solver_ticks=%u hand=%d palm_gap_m=%.3f balancing=%d",
+                              slot.wound_ticks, hand, std::hypot(gap[0], gap[1], gap[2]), nm_agent_is_balancing(actor));
                 note("Delirium wound hold", slot, detail);
             }
         }
     }
 }
 
-void play_hit(Slot& slot, const Hit& hit, std::optional<std::uint64_t> admitted_by) {
+void play_hit(Slot& slot, const Hit& hit, std::optional<std::uint64_t> admitted_by, Vec incoming) {
     auto* actor = solver->actor(slot.instance.owner);
+    if (slot.wall_press.vehicle) return;
     if (const auto* contact = std::get_if<bump_native::Contact>(&hit)) {
         // A stock knockdown has already transferred its incoming velocity.
         // Supply the player's initial contact only when this bump created the body.
@@ -603,8 +756,10 @@ void play_hit(Slot& slot, const Hit& hit, std::optional<std::uint64_t> admitted_
                                                    &part, &body_impulse);
         slot.skip_initial_player_contact = impulse > 0.f;
         if (impulse > 0.f) {
-            const auto ticks = bump_response::begin_lean(actor, solver->scene(), contact->direction, contact->closing);
-            if (ticks) slot.bump_lean_ticks = ticks;
+            if (contact->closing > 5.5f || nm_agent_task_travel_balance(actor, solver->scene(), contact->incoming.data()) != 1) {
+                const auto ticks = bump_response::begin_lean(actor, solver->scene(), contact->direction, contact->closing);
+                if (ticks) slot.bump_lean_ticks = ticks;
+            }
         }
         char detail[160];
         std::snprintf(detail, sizeof(detail),
@@ -615,13 +770,13 @@ void play_hit(Slot& slot, const Hit& hit, std::optional<std::uint64_t> admitted_
         return;
     }
     end_bump_lean(slot);
-    interrupt_rise(slot, "new hit");
+    slot.recovery = {};
     door_grip::interrupt(*solver, slot.instance.owner, "new hit");
     if (const auto* shot = std::get_if<hit_events::Gunshot>(&hit)) {
         const bool supply_push = admitted_by == shot->order;
         hit_events::ShotLocation location{};
         if (!hit_events::react(*shot, actor, solver->scene(), supply_push, &location,
-                               solver->capsules(slot.instance.owner)))
+                               solver->capsules(slot.instance.owner), incoming))
             return;
         bool holding = false;
         int hand = -1;
@@ -647,17 +802,21 @@ void play_hit(Slot& slot, const Hit& hit, std::optional<std::uint64_t> admitted_
             if (holding && leg)
                 native::keep_knockdown_for(slot.instance.human, leg_wound_ms);
         }
-        char detail[224];
+        char detail[250];
         std::snprintf(detail, sizeof(detail),
-                      "set=%s standing_point_push_Ns=%.3f part=%d region=%d source=%s hold=%d wound=(%.3f,%.3f,%.3f) mark_part=%d hand=%d",
+                      "set=%s standing_point_push_Ns=%.3f part=%d region=%d source=%s hold=%d wound=(%.3f,%.3f,%.3f) mark_part=%d hand=%d moving_balance=%d incoming_m_s=%.2f",
                       shot->set, supply_push ? shot->task_force : 0.f, location.part, shot->region,
                       location.source ? location.source : "unknown", int(holding),
-                      wound.at[0], wound.at[1], wound.at[2], wound_part, hand);
+                      wound.at[0], wound.at[1], wound.at[2], wound_part, hand, int(location.moving_balance),
+                      player_contact::length(incoming));
         note("Delirium gunshot reaction", slot, detail);
     } else {
         const auto& impact = std::get<impact_context::Event>(hit);
         if (impact_context::react(impact, actor, solver->scene())) {
             nm_agent_hold_wound(actor, nullptr, 0, nullptr, nullptr, 0.f);
+            if (impact.kind == impact_context::Kind::melee && health_fraction(slot.instance) > .30f &&
+                nm_agent_task_travel_balance(actor, solver->scene(), incoming.data()) == 1)
+                note("Delirium moving balance after a melee hit", slot);
             note(impact.kind == impact_context::Kind::melee ? "Delirium melee reaction"
                                                             : "Delirium explosion reaction",
                  slot);
@@ -674,6 +833,8 @@ void deliver_hits(const std::array<Ragdoll, 12>& snapshots, float seconds) {
             pending = {};
             pending.human = hit.human;
         }
+        if (pending.hits.empty() && !native_started)
+            pending.incoming = bump_native::recent_velocity(hit.human);
         pending.native_started |= native_started;
         pending.hits.emplace_back(hit);
     };
@@ -709,8 +870,11 @@ void deliver_hits(const std::array<Ragdoll, 12>& snapshots, float seconds) {
         });
         if (current != slots.end()) {
             if (!current->dead && !native::dead(current->instance)) {
-                for (const auto& hit : pending.hits)
-                    play_hit(*current, hit, pending.admitted_by);
+                auto incoming = pending.incoming;
+                for (const auto& hit : pending.hits) {
+                    play_hit(*current, hit, pending.admitted_by, incoming);
+                    incoming = {};
+                }
             }
             it = hits_by_owner.erase(it);
             continue;
@@ -755,39 +919,49 @@ void discard_hits() noexcept {
     }
 }
 
-void keep_pelvis_above_floor(Slot& slot, NmAgent* actor, std::array<Frame, 21>& frames) {
+void keep_pelvis_in_bounds(Slot& slot, NmAgent* actor, std::array<Frame, 21>& frames) {
     const auto& pelvis = slot.proxies[slot.pelvis_body];
     auto next = point(compose(native_transform(frames[pelvis.part]), pelvis.offset));
-    float ground = 0.f;
-    if (next[1] < slot.previous_pelvis[1] &&
-        crossed_static_floor(game_image, slot.previous_pelvis, next, ground)) {
-        // A continuous cast hit an actual upward-facing SR2 surface between the
-        // last two poses. Keep joint offsets and the actor's relative velocities.
-        const float shift = ground + 0.10f - next[1];
+    const auto resolve = [&](Vec normal, Vec correction) {
+        // Translate the entire pose and remove its inward motion together.
+        // The correction preserves joint offsets, spin and tangential velocity.
+        const auto axis = to_sdk(normal);
+        const auto shift = to_sdk(correction);
         Vec velocity{}, spin{};
         if (nm_agent_get_part_velocity(actor, pelvis.part, velocity.data(), spin.data()) < 0)
-            throw std::runtime_error("Could not read pelvis velocity at floor contact");
-        const float remove_fall = std::min(velocity[2], 0.f);
+            throw std::runtime_error("Could not read pelvis velocity at static contact");
+        const auto inward = player_contact::mul(axis, std::min(player_contact::dot(velocity, axis), 0.f));
         for (int i = 0; i < static_cast<int>(frames.size()); ++i) {
             if (nm_agent_get_part_velocity(actor, i, velocity.data(), spin.data()) < 0)
-                throw std::runtime_error("Could not resolve continuous floor contact");
-            frames[i][2] += shift;
-            velocity[2] -= remove_fall;
-            set_part_velocity(actor, i, frames[i], velocity, spin);
+                throw std::runtime_error("Could not resolve continuous static contact");
+            for (int k = 0; k < 3; ++k) frames[i][k] += shift[k];
+            set_part_velocity(actor, i, frames[i], subtract(velocity, inward), spin);
         }
-        next[1] += shift;
+        next = add(next, correction);
+    };
+    Vec normal{}, correction{};
+    if (crossed_static_wall(game_image, slot.previous_pelvis, next, normal, correction)) {
+        resolve(normal, correction);
+        if (!slot.reported_wall_correction) {
+            note("Delirium resolved a swept SR2 wall contact", slot);
+            slot.reported_wall_correction = true;
+        }
+    }
+    float ground = 0.f;
+    if (crossed_static_floor(game_image, slot.previous_pelvis, next, ground)) {
+        resolve({0, 1, 0}, {0, ground + 0.10f - next[1], 0});
         if (slot.floor_corrections++ == 0)
             note("Delirium resolved a swept SR2 floor contact", slot);
     }
     slot.previous_pelvis = next;
 }
 
-void sample_pose(Slot& slot, NmAgent* actor, bool check_floor) {
+void sample_pose(Slot& slot, NmAgent* actor, bool check_world) {
     auto& sample = slot.current;
     if (nm_agent_get_part_transforms(actor, sample.parts.front().data(), 21) != 21)
         throw std::runtime_error("No Delirium pose after stepping");
-    if (check_floor)
-        keep_pelvis_above_floor(slot, actor, sample.parts);
+    if (check_world)
+        keep_pelvis_in_bounds(slot, actor, sample.parts);
     std::string error;
     if (solver->pose(slot.instance.owner, sample.local_pose, error) != slot.rig.hips)
         throw std::runtime_error(error.empty() ? "Missing Delirium pelvis" : error);
@@ -875,6 +1049,16 @@ void write_pose(Slot& slot, unsigned ticks, float fraction, float seconds) {
     if (!pose::world_frames(slot.rig, slot.local_pose.data(), slot.local_pose.size(), slot.rig.hips,
                             slot.world_pose.data(), slot.world_pose.size()))
         throw std::runtime_error("Could not reconstruct the Delirium bone pose");
+    if (slot.car_bailout && !slot.dead) {
+        const auto chest = std::find(slot.rig.parts.begin(), slot.rig.parts.end(), 9);
+        if (chest != slot.rig.parts.end()) {
+            const auto* hip = slot.world_pose.data() + 7 * slot.rig.hips;
+            const auto* upper = slot.world_pose.data() + 7 * (chest - slot.rig.parts.begin());
+            // world_frames already converted the solver pose to SR2 world axes.
+            bailout_camera::track(slot.instance.owner, {(hip[0] + upper[0]) * .5f,
+                (hip[1] + upper[1]) * .5f, (hip[2] + upper[2]) * .5f});
+        }
+    }
     door_grip::align_palms(*solver, slot.instance.owner, slot.rig, slot.world_pose,
                            slot.current.parts[16], slot.current.parts[20]);
     fit_armed_wound_palm(slot, seconds);
@@ -956,14 +1140,52 @@ void write_pose(Slot& slot, unsigned ticks, float fraction, float seconds) {
     }
 }
 
+void track_recovery_timing(Slot& slot, unsigned ticks) noexcept {
+    if (!ticks || slot.dead || slot.in_water || slot.on_fire || !native::recovery_actor(slot.instance.human))
+        return;
+    auto* actor = solver->actor(slot.instance.owner);
+    slot.trunk_speed = slot.trunk_spin = 0.f;
+    for (int part : {0, 10}) {
+        Vec linear{}, angular{};
+        if (nm_agent_get_part_velocity(actor, part, linear.data(), angular.data()) < 0 ||
+            !finite(linear) || !finite(angular)) {
+            slot.observed_recovery = false;
+            slot.recovery = {};
+            return;
+        }
+        slot.trunk_speed = std::max(slot.trunk_speed, std::hypot(linear[0], linear[1], linear[2]));
+        slot.trunk_spin = std::max(slot.trunk_spin, std::hypot(angular[0], angular[1], angular[2]));
+    }
+    slot.observed_recovery = true;
+    if (slot.trunk_speed > .85f || slot.trunk_spin > 1.8f) {
+        slot.recovery = {};
+        return;
+    }
+    engine::RiseState state{};
+    slot.observed_recovery = solver->rise_state(slot.instance.owner, state);
+    slot.recovery.sample(ticks, slot.observed_recovery && state.speed < .65f, state.grounded,
+                         state.upright, state.stable);
+}
+
 void update_contact_reactions(Slot& slot) {
     auto* actor = solver->actor(slot.instance.owner);
+    if (slot.car_bailout && !slot.reported_bailout_roll && !slot.dead) {
+        float directed{};
+        Vec direction{};
+        if (nm_agent_get_param(actor, "rollDownStairs", "useCustomRollDir", &directed) == 1 && directed > 0.f &&
+            nm_agent_get_param(actor, "rollDownStairs", "customRollDir", direction.data()) == 3) {
+            char detail[96];
+            std::snprintf(detail, sizeof(detail), "direction=(%.3f,%.3f,%.3f)", direction[0], direction[1], direction[2]);
+            note("Delirium vehicle jump entered directional roll", slot, detail);
+            slot.reported_bailout_roll = true;
+        }
+    }
     const bool floating = nm_agent_in_water(actor) == 1;
     if (floating != slot.in_water) {
         slot.in_water = floating;
         if (floating) {
             end_bump_lean(slot);
-            interrupt_rise(slot, "water");
+            slot.recovery = {};
             door_grip::interrupt(*solver, slot.instance.owner, "water");
             nm_agent_hold_wound(actor, nullptr, 0, nullptr, nullptr, 0.f);
         }
@@ -974,9 +1196,9 @@ void update_contact_reactions(Slot& slot) {
     }
     // The gripping car still collides with the body. Its own impact reaction
     // would replace the hand task while the pedestrian is being dragged.
-    if (slot.dead || door_grip::attached(slot.instance.owner))
+    if (slot.dead || slot.wall_press.vehicle || door_grip::attached(slot.instance.owner))
         return;
-    if (!floating && (!slot.high_fall || !slot.wound_frames.empty())) {
+    if (!floating && !slot.car_bailout && (!slot.high_fall || !slot.wound_frames.empty())) {
         Vec center{}, speed{};
         if (nm_agent_get_com(actor, center.data(), speed.data()) == 0 && speed[2] < high_fall_vertical_speed) {
             const bool holding = nm_agent_wound_state(actor, nullptr, nullptr, nullptr, nullptr) == 1;
@@ -1012,6 +1234,12 @@ void apply_player_contacts(unsigned ticks) {
     for (auto& slot : slots) {
         if (!slot.controlled)
             continue;
+        if (slot.departure_vehicle) {
+            const int index = slot.door_contact_seconds > 0.f ? contacts.active_box_for_vehicle(slot.departure_vehicle) : -1;
+            nm_agent_set_departure_box(solver->actor(slot.instance.owner), index);
+            slot.door_contact_seconds -= seconds;
+            if (index < 0) slot.departure_vehicle = 0;
+        }
         if (slot.skip_initial_player_contact) {
             slot.skip_initial_player_contact = false;
             continue;
@@ -1069,6 +1297,15 @@ bool open_driver(HMODULE game) {
         host_log(error.c_str());
     } else {
         nm_set_carry_pushes(1);
+        const auto animation_path = gta.u8string();
+        game_clips.reset(nm_vehicle_exits_open(reinterpret_cast<const char*>(animation_path.c_str())));
+        player_bailout::set_animations(game_clips.get());
+        if (game_clips) host_log("Loaded GTA IV moving-car jump_out clips from the installed game.");
+        else {
+            char message[256]{};
+            nm_last_error(message,sizeof(message));
+            host_log(message);
+        }
         if (!hit_events::load_weapon_tasks(gta))
             host_log(
                 "Some GTA IV weapon settings were unavailable. Using the Playroom fallback for those classes.");
@@ -1086,12 +1323,12 @@ void before_havok(float seconds) noexcept {
             host_log("Reached the SR2 physics substep.");
             dumped_first_step = true;
         }
+        player_bailout::sample(seconds);
         poll_ragdoll_button(seconds);
-        standing_handoff::advance(seconds);
-        recovery_blend::prune();
         std::array<CollisionFocus, 12> foci{};
         std::array<Ragdoll, 12> snapshots;
         std::size_t n = 0;
+        auto departure_focus = player_bailout::collision_focus();
         for (unsigned i = 0; i < slots.size(); ++i) {
             auto& slot = slots[i];
             auto& current = snapshots[i] = active_slot(i);
@@ -1099,22 +1336,26 @@ void before_havok(float seconds) noexcept {
                 forget(slot, false);
             if (slot.controlled)
                 slot.seconds_since_draw += seconds;
-            if (current.owner)
-                foci[n++] = {current.owner, hip_position(current)};
+            if (current.owner) {
+                if (departure_focus && current.owner==departure_focus->owner) {
+                    foci[n++]=*departure_focus;
+                    departure_focus.reset();
+                } else foci[n++] = {current.owner, hip_position(current)};
+            }
         }
+        if (departure_focus && n<foci.size()) foci[n++]=*departure_focus;
         // Previous simulation jobs have joined. The next Havok job has not started.
         static bool contact_gap = false;
         if (!contacts.update(game_image, solver->scene(), std::span(foci).first(n), seconds)) {
+            player_bailout::clear();
             if (armed_world_ready.exchange(false, std::memory_order_relaxed))
                 armed_native::clear();
-            standing_handoff::clear();
             door_grip::reset(*solver);
             discard_hits();
             if (n && !contact_gap)
                 host_log("SR2 ragdolls present. Waiting for world collision.");
             contact_gap = n != 0;
             for (unsigned i = 0; i < slots.size(); ++i) {
-                recovery_blend::forget(i);
                 if (slots[i].controlled)
                     forget(slots[i], true);
             }
@@ -1125,33 +1366,23 @@ void before_havok(float seconds) noexcept {
         for (unsigned i = 0; i < slots.size(); ++i) {
             auto& slot = slots[i];
             const auto& current = snapshots[i];
-            if (native::npc(current.human)) {
-                if (native::getting_up(current.human)) {
-                    if (!slot.controlled || slot.rise == RisePhase::none) {
-                        if (slot.controlled) forget(slot, true);
-                        continue;
-                    }
-                    slot.entered_getup = true;
-                    slot.rise_seconds += seconds;
-                    if (slot.rise == RisePhase::interrupted)
-                        slot.reaction_seconds += seconds;
-                } else if (slot.controlled && slot.entered_getup) {
-                    interrupt_rise(slot, "new native knockdown");
-                    slot.entered_getup = false;
-                    slot.rise = RisePhase::none;
-                }
+            if (native::getting_up(current.human)) {
+                if (slot.controlled) forget(slot, true);
+                continue;
             }
             if (slot.controlled) {
                 try {
+                    if (!local_player(slot.instance)) update_vehicle_press(slot, solver->actor(slot.instance.owner));
                     read_game_impulses(slot);
+                    slot.fast_chassis_seconds = std::max(0.f, slot.fast_chassis_seconds - seconds);
+                    slot.wall_impact_seconds = std::max(0.f, slot.wall_impact_seconds - seconds);
                 } catch (const std::exception& e) {
                     retry_actor(slot, current, e.what());
                 }
                 continue;
             }
-            if (!current.owner)
+            if (!current.owner || player_bailout::animating(current.owner))
                 continue;
-            recovery_blend::forget(i);
             slot.instance = current;
             if (slot.retry_after > 0) {
                 slot.retry_after -= seconds;
@@ -1174,9 +1405,9 @@ void before_havok(float seconds) noexcept {
         for (auto& slot : slots) {
             if (!slot.controlled) continue;
             const auto& doll = slot.instance;
-            const bool free_arms = !slot.dead && !slot.on_fire && !slot.in_water && !door_grip::attached(doll.owner);
-            if (free_arms && slot.rise != RisePhase::none && slot.armed.rising_item) continue;
-            const bool want_aim = free_arms && slot.rise == RisePhase::none && native::can_hold_pose(doll.human);
+            const bool free_arms = !slot.dead && !slot.on_fire && !slot.in_water && !slot.wall_press.vehicle &&
+                                   !door_grip::attached(doll.owner);
+            const bool want_aim = free_arms && native::can_hold_pose(doll.human);
             armed_response::prepare(slot.armed, *solver, doll, want_aim);
         }
         deliver_hits(snapshots, seconds);
@@ -1215,11 +1446,13 @@ void after_havok(float seconds) noexcept {
             if (!slot.controlled)
                 continue;
             try {
-                if (ticks)
+                if (ticks) {
                     update_contact_reactions(slot);
+                    track_recovery_timing(slot, ticks);
+                }
                 write_pose(slot, ticks, fraction, seconds);
-                if (slot.armed.weapon.owner && !slot.dead && !slot.on_fire && !slot.in_water && slot.rise == RisePhase::none) {
-                    const int head = slot.rise_landmarks.front();
+                if (slot.armed.weapon.owner && !slot.dead && !slot.on_fire && !slot.in_water) {
+                    const int head = slot.head_bone;
                     armed_response::shoot(slot.armed, *solver, slot.instance, ticks,
                                           head >= 0 ? &slot.world_pose[7 * head] : nullptr);
                 }
@@ -1246,175 +1479,42 @@ bool keep_dead_npc_ragdoll(std::byte* human) noexcept {
     return false;
 }
 
-namespace {
-bool recovering_from_hit(const Slot& slot) noexcept {
-    const auto* actor = solver->actor(slot.instance.owner);
-    return door_grip::attached(slot.instance.owner) ||
-           nm_agent_wound_state(actor, nullptr, nullptr, nullptr, nullptr) == 1;
-}
-
-bool upright_clip_target(const Slot& slot) noexcept {
-    const auto [head, left_foot, right_foot] = slot.rise_landmarks;
-    if (head < 0 || left_foot < 0 || right_foot < 0) return false;
-    const auto height = [&](const std::vector<float>& frames, int bone) {
-        const auto z = [&frames](int i) { return frames[7 * i + 2]; };
-        return z(bone) - .5f * (z(left_foot) + z(right_foot));
-    };
-    return height(slot.rise_clip, slot.rig.hips) >= .82f * height(slot.rig.bind_frames, slot.rig.hips) &&
-           height(slot.rise_clip, head) >= .85f * height(slot.rig.bind_frames, head);
-}
-
-void plant_standing_target(Slot& slot, const engine::RiseState& state) {
-    if (slot.stance_started < 0.f) {
-        const float standing_hip = slot.rig.bind_frames[7 * slot.rig.hips + 2];
-        if (!state.grounded || state.hip_height < .45f * standing_hip || state.torso_up < .2f)
-            return;
-        if (slot.standing_clip.empty()) slot.standing_clip = slot.rise_clip;
-        slot.supported_goal.resize(slot.standing_clip.size());
-        if (!pose::supported_stance(slot.rig, slot.standing_clip, state.ground, state.forward,
-                                    slot.supported_goal)) return;
-        slot.stance_started = slot.rise_seconds;
-        report_rise("Delirium planted the standing target", slot, state);
-    }
-    // SR2 may finish a front get-up with one foot still in the air. Continue
-    // the muscle targets toward a two-foot stance over the actual support.
-    // These are spring and joint-motor goals. Only the solver moves the body.
-    const float t = std::clamp((slot.rise_seconds - slot.stance_started) / .4f, 0.f, 1.f);
-    const float weight = t*t*(3.f - 2.f*t);
-    for (std::size_t i = 0; i < slot.rise_clip.size(); i += 7) {
-        for (int j = 0; j < 3; ++j)
-            slot.rise_clip[i+j] = std::lerp(slot.standing_clip[i+j], slot.supported_goal[i+j], weight);
-        pose::blend_rotation(slot.standing_clip.data()+i+3, slot.supported_goal.data()+i+3,
-                             weight, slot.rise_clip.data()+i+3);
-    }
-}
-
-bool finish_standing(Slot& slot, const engine::RiseState& state) noexcept {
-    if (!native::place_upright(slot.instance, to_sdk(state.ground), to_sdk(state.forward)))
-        return false;
-    if (slot.rendered && slot.seconds_since_draw <= .25f) {
-        const auto index = static_cast<unsigned>(&slot - slots.data());
-        standing_handoff::begin(index, slot.instance, slot.rig, slot.displayed_pose, slot.displayed_offset);
-    }
-    report_rise("Delirium standing handoff", slot, state);
-    forget(slot, true);
-    return true;
-}
-}
-
 native::GetupDecision on_native_getup(std::byte* human) noexcept {
     using native::GetupDecision;
-    auto* slot = living_physics_npc(human);
-    if (!slot || slot->in_water || slot->on_fire || !native::can_hold_pose(human))
+    auto* slot = recovering_actor(human);
+    if (!slot || slot->in_water || slot->on_fire || !native::can_begin_recovery(human))
         return GetupDecision::stock;
-    try {
-        if (slot->bump_lean_ticks || recovering_from_hit(*slot))
-            return GetupDecision::defer;
-        engine::RiseState state{};
-        if (!solver->rise_state(slot->instance.owner, state))
-            return GetupDecision::stock;
-        // An NPC who caught their balance is already on their feet. Sending
-        // them through a floor get-up would pull a standing body to the road.
-        if (state.stable)
-            return finish_standing(*slot, state) ? GetupDecision::complete : GetupDecision::stock;
-        if (!state.grounded || state.upright || state.speed > 1.0f)
-            return GetupDecision::defer;
-        armed_response::begin_rise(slot->armed, *solver);
-        slot->rise = RisePhase::awaiting_clip;
-        slot->rise_seconds = 0.f;
-        slot->rise_targets = 0;
-        slot->entered_getup = false;
-        slot->clip_completed = false;
-        slot->stance_started = -1.f;
-        slot->standing_clip.clear();
-        report_rise("Delirium physical get-up requested", *slot, state);
-        return GetupDecision::stock;
-    } catch (...) {
-        return GetupDecision::stock;
+    auto* actor = solver->actor(slot->instance.owner);
+    if (slot->bump_lean_ticks || slot->wall_press.vehicle || door_grip::attached(slot->instance.owner) ||
+        nm_agent_wound_state(actor, nullptr, nullptr, nullptr, nullptr) == 1)
+        return GetupDecision::defer;
+    if (!slot->observed_recovery) return GetupDecision::stock;
+    if (!slot->recovery.ready()) {
+        if (!slot->reported_wait) {
+            note("Waiting for the landing before the SR2 get-up", *slot);
+            slot->reported_wait = true;
+        }
+        return GetupDecision::defer;
     }
-}
-
-void sample_native_getup_target(std::byte* human) noexcept {
-    auto* slot = living_physics_npc(human);
-    if (!slot || slot->rise == RisePhase::none || !native::getting_up(human))
-        return;
-    try {
-        slot->entered_getup = true;
-        if (slot->in_water || slot->on_fire || slot->dead)
-            return;
+    if (slot->recovery.posture == RecoveryTiming::Posture::standing) {
         engine::RiseState state{};
-        if (slot->rise == RisePhase::interrupted) {
-            if (slot->reaction_seconds < .5f || recovering_from_hit(*slot) ||
-                !solver->rise_state(slot->instance.owner, state) || !state.grounded || state.speed > 1.0f)
-                return;
-            slot->rise = RisePhase::awaiting_clip;
+        if (solver->rise_state(slot->instance.owner, state) && state.stable &&
+            native::place_upright(slot->instance, to_sdk(state.ground), to_sdk(state.forward))) {
+            note("Returned to SR2 on the feet after catching balance", *slot);
+            forget(*slot, true);
+            return GetupDecision::complete;
         }
-        // Holding SR2's completion check gives the physical body time to bear
-        // its weight. Its action can then loop or be replaced by idle. Keep
-        // the upright goal it actually reached rather than feeding a second
-        // floor pose into the muscles while the NPC is nearly standing.
-        if (!slot->clip_completed || slot->standing_clip.empty()) {
-            if (!native::sample_skeleton(slot->instance, slot->rig, slot->rise_clip))
-                return;
-            if (upright_clip_target(*slot)) slot->standing_clip = slot->rise_clip;
-        }
-        if (slot->clip_completed && (slot->stance_started >= 0.f || solver->rise_state(slot->instance.owner, state)))
-            plant_standing_target(*slot, state);
-        const auto& target = slot->clip_completed && slot->stance_started < 0.f && !slot->standing_clip.empty()
-                               ? slot->standing_clip : slot->rise_clip;
-        std::string error;
-        if (slot->rise == RisePhase::awaiting_clip) {
-            if (!solver->begin_rise(slot->instance.owner, error)) {
-                note("Delirium could not start physical get-up", *slot, error.c_str());
-                slot->rise = RisePhase::none;
-                return;
-            }
-            slot->rise = RisePhase::lifting;
-        }
-        if (!solver->rise_target(slot->instance.owner, target, error)) {
-            note("Delirium could not read get-up target", *slot, error.c_str());
-            solver->cancel_rise(slot->instance.owner);
-            slot->rise = RisePhase::none;
-            return;
-        }
-        ++slot->rise_targets;
-        if ((slot->rise_targets == 1 || slot->rise_targets % 15 == 0) &&
-            solver->rise_state(slot->instance.owner, state))
-            report_rise(slot->rise_targets == 1 ? "Delirium muscle rise" : "Delirium physical get-up pose", *slot, state);
-    } catch (...) {
-        slot->rise = RisePhase::none;
-        note("Delirium could not prepare the physical get-up", *slot);
+        return GetupDecision::defer;
     }
-}
-
-bool hold_native_getup(std::byte* human) noexcept {
-    auto* slot = living_physics_npc(human);
-    if (!slot || slot->rise == RisePhase::none)
-        return false;
-    slot->clip_completed = true;
-    try {
-        if (!slot->on_fire && !slot->in_water) {
-            engine::RiseState state{};
-            if (solver->rise_state(slot->instance.owner, state)) {
-                if (state.ready) {
-                    if (!finish_standing(*slot, state)) {
-                        note("Returned standing NPC to SR2 for placement", *slot);
-                        forget(*slot, true);
-                    }
-                    return false;
-                }
-                if (slot->rise == RisePhase::interrupted || slot->rise_targets || slot->rise_seconds < 1.5f)
-                    return true;
-            }
-        }
-    } catch (...) {}
-    note("SR2 resumed recovery after the physical target became unavailable", *slot);
-    forget(*slot, true);
-    return false;
+    char detail[110];
+    std::snprintf(detail, sizeof(detail), "quiet_ticks=%u trunk_m_s=%.3f trunk_rad_s=%.3f",
+                  slot->recovery.quiet_ticks, slot->trunk_speed, slot->trunk_spin);
+    note("Settled for stock SR2 get-up", *slot, detail);
+    return GetupDecision::stock;
 }
 
 void before_native_recovery(std::byte* human) noexcept {
-    if (stopped || !solver || !native::npc(human))
+    if (stopped || !solver || !native::recovery_actor(human))
         return;
     for (unsigned i = 0; i < slots.size(); ++i) {
         auto& slot = slots[i];
@@ -1436,10 +1536,9 @@ void before_native_recovery(std::byte* human) noexcept {
             note(recently_drawn ? "Seeded SR2 get-up from the displayed Delirium pose"
                                 : "Seeded SR2 get-up from the current Delirium pose", slot);
         }
-        if (seeded || slot.rise == RisePhase::awaiting_clip)
-            recovery_blend::seed(i, ragdoll);
-        if (slot.rise != RisePhase::awaiting_clip)
-            forget(slot, true);
+        // The engine captures this fallen pose, chooses its own get-up and
+        // controls all following frames, including the return to locomotion.
+        forget(slot, true);
         return;
     }
 }
@@ -1447,7 +1546,7 @@ void before_native_recovery(std::byte* human) noexcept {
 void after_native_pose(std::byte* human) noexcept {
     if (stopped || !human || !solver)
         return;
-    standing_handoff::render(human);
+    player_bailout::render(human);
     if (!solver->actor_count()) return;
     for (unsigned index = 0; index < slots.size(); ++index) {
         auto& slot = slots[index];
@@ -1457,9 +1556,8 @@ void after_native_pose(std::byte* human) noexcept {
             return;
         pose::RenderMetrics metrics{};
         const auto offset = door_grip::publication_offset(slot.instance.owner);
-        const auto allowed = slot.rise != RisePhase::none ? pose::RenderState::physical_rise : pose::RenderState::ragdoll;
         if (!pose::write_render_pose(reinterpret_cast<Object>(game_image), human, slot.world_pose, metrics,
-                                     offset, allowed))
+                                     offset))
             return;
         if (!slot.displayed_pose.empty()) {
             std::copy(slot.world_pose.begin(), slot.world_pose.end(), slot.displayed_pose.begin());

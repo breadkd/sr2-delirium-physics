@@ -102,24 +102,11 @@ bool draw_held_weapon(native::Object human) noexcept {
 }
 
 void stop(Response& response, engine::World& world) noexcept {
-    auto identity = response.rising_item;
-    if (response.weapon.owner) {
-        identity = draw_identity(response.weapon.owner, response.weapon.item);
-        release_aim(response, world);
-    }
-    if (!identity) return;
+    if (!response.weapon.owner) return;
+    auto identity = draw_identity(response.weapon.owner, response.weapon.item);
+    release_aim(response, world);
     drawn[(identity >> 32) & 0xfff].compare_exchange_strong(identity, 0, std::memory_order_relaxed);
     response = {};
-}
-
-void begin_rise(Response& response, engine::World& world) noexcept {
-    if (!response.weapon.owner) return;
-    const auto item = draw_identity(response.weapon.owner, response.weapon.item);
-    release_aim(response, world);
-    response = {};
-    // The rising hand follows SR2's get-up pose with the same attached model.
-    // The trigger and wound-hand reservation have already been released.
-    response.rising_item = item;
 }
 
 void prepare(Response& response, engine::World& world, const native::Ragdoll& doll, bool eligible) {

@@ -842,7 +842,7 @@ ShotLocation resolve(const Gunshot& shot, NmAgent* agent, std::span<const std::a
 } // namespace
 
 bool react(const Gunshot& shot, NmAgent* agent, const NmWorld* scene, bool supply_point_push,
-           ShotLocation* location, std::span<const std::array<float, 2>> fitted_capsules) noexcept {
+           ShotLocation* location, std::span<const std::array<float, 2>> fitted_capsules, Vec incoming) noexcept {
     if (location)
         *location = {};
     if (!agent || !scene || !shot.set || !native::finite(shot.at) || !native::finite(shot.direction) ||
@@ -850,7 +850,7 @@ bool react(const Gunshot& shot, NmAgent* agent, const NmWorld* scene, bool suppl
         shot.task_force <= 0.f || nm_agent_is_dead(agent) ||
         (shot.human && native::human_for_owner(shot.owner) != shot.human))
         return false;
-    const auto hit = resolve(shot, agent, fitted_capsules);
+    auto hit = resolve(shot, agent, fitted_capsules);
     if (hit.part < 0)
         return false;
     if (supply_point_push) {
@@ -866,9 +866,12 @@ bool react(const Gunshot& shot, NmAgent* agent, const NmWorld* scene, bool suppl
         if (nm_agent_apply_impulse(agent, hit.part, hit.at.data(), impulse.data()) < 0)
             return false;
     }
-    if (nm_agent_task_shot_force(agent, scene, shot.set, hit.part, hit.at.data(), shot.direction.data(),
-                                 shot.health, shot.task_force) != 0)
+    const int reaction = nm_agent_task_moving_shot(agent, scene, shot.set, hit.part, hit.at.data(),
+                                                  shot.direction.data(), shot.health, shot.task_force,
+                                                  incoming.data());
+    if (reaction < 0)
         return false;
+    hit.moving_balance = reaction == 1;
     if (location)
         *location = hit;
     return true;

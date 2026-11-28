@@ -104,9 +104,18 @@ bool within_reach(Object human, Vec handle) noexcept {
     for (const auto& names : arm) {
         Vec shoulder{}, elbow{}, wrist{}, knuckle{};
         if (!joint(names[0], shoulder) || !joint(names[1], elbow) || !joint(names[2], wrist)) continue;
-        const float hand_length = joint(names[3], knuckle) ? distance(wrist, knuckle) * .6f : 0.f;
+        const bool has_knuckle = joint(names[3], knuckle);
+        const float hand_length = has_knuckle ? distance(wrist, knuckle) * .6f : 0.f;
         const float reach = distance(shoulder, elbow) + distance(elbow, wrist) + hand_length;
-        if (std::isfinite(reach) && reach > 0.f && distance(shoulder, handle) <= reach + .08f) return true;
+        if (!std::isfinite(reach) || reach <= 0.f) continue;
+        const float stretch = distance(shoulder, handle) - reach;
+        if (stretch <= .08f) return true;
+        // The animated shoulder can still be back as the hand reaches after a moving door.
+        if (has_knuckle && stretch <= .22f) {
+            Vec palm{};
+            for (int k = 0; k < 3; ++k) palm[k] = std::lerp(wrist[k], knuckle[k], .6f);
+            if (distance(palm, handle) <= .38f) return true;
+        }
     }
     return false;
 }
@@ -123,7 +132,7 @@ bool matches_entry(Object rider, Object human, std::uint32_t vehicle, Object pla
 }
 } // namespace
 
-std::optional<Attempt> attempt() noexcept {
+std::optional<Reach> reachable_attempt() noexcept {
     const auto player = read<Object>(native::address(0x21703d4));
     if (!player) return {};
     const auto vehicle = read<std::uint32_t>(player, 0xd74);
@@ -131,6 +140,7 @@ std::optional<Attempt> attempt() noexcept {
     if (!car) return {};
     const auto record = read<Object>(player, 0x10e0);
     if (!record || read<std::uint32_t>(record) != vehicle) return {};
+    Vec handle{};
     for (int i = 0; i < 8; ++i) {
         const auto rider = record + 0x34c + i * 0xa8;
         if (read<int>(rider, 4) != 1) continue;
@@ -140,8 +150,8 @@ std::optional<Attempt> attempt() noexcept {
             read<Object>(human, 0x10e0) != record || read<unsigned char>(human, 0x595) != 0 ||
             !(read<float>(human, 0x1124) > 0.f) || !matches_entry(rider, human, vehicle, player))
             continue;
-        Vec handle{};
-        if (door_position(car, 0, handle) && within_reach(human, handle)) return Attempt{owner, vehicle, human, 0};
+        if (!door_position(car, 0, handle)) return {};
+        if (within_reach(human, handle)) return Reach{{owner, vehicle, human, record, 0}, handle};
     }
     return {};
 }
@@ -163,18 +173,18 @@ bool request_ragdoll(const Attempt& a, int duration_ms) noexcept {
         !driving(player, a.vehicle) || a.seat != 0 || duration_ms <= 0)
         return false;
     const auto record = read<Object>(human, 0x10e0);
-    if (!record) {
-        // Pulling away can cancel entry between observation and the physics step.
-        return !read<std::uint32_t>(human, 0xd74) && native::request_hit_ragdoll(human, duration_ms);
+    if (record) {
+        if (record != a.interaction || read<std::uint32_t>(record) != a.vehicle) return false;
+        for (int i = 0; i < 8; ++i) {
+            const auto rider = record + 0x34c + i * 0xa8;
+            if (read<std::uint32_t>(rider) != a.owner || !matches_entry(rider, human, a.vehicle, player)) continue;
+            // character_ragdoll performs its normal immunity, ownership and pool checks,
+            // then cancels only this entering human's transaction at 0x9AC8F9..0x9AC90D.
+            return native::request_native_ragdoll(human, duration_ms);
+        }
     }
-    if (read<std::uint32_t>(record) != a.vehicle) return false;
-    for (int i = 0; i < 8; ++i) {
-        const auto rider = record + 0x34c + i * 0xa8;
-        if (read<std::uint32_t>(rider) != a.owner || !matches_entry(rider, human, a.vehicle, player)) continue;
-        // character_ragdoll performs its normal immunity, ownership and pool checks,
-        // then cancels only this entering human's transaction at 0x9AC8F9..0x9AC90D.
-        return native::request_native_ragdoll(human, duration_ms);
-    }
-    return false;
+    // Pulling away can cancel entry before the associated record is cleared.
+    // The stock on-foot check still has to accept the just-observed attacker.
+    return !read<std::uint32_t>(human, 0xd74) && native::request_hit_ragdoll(human, duration_ms);
 }
 } // namespace sr2::carjack_native

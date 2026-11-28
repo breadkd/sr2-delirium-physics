@@ -168,7 +168,7 @@ void sample_nearby_humans(Object player, Vec position) noexcept {
             const auto p = read<Vec>(h, 0x14);
             if (read<unsigned char>(h, 0x595) || read<unsigned>(h, 0xd74) ||
                 (read<unsigned>(h, 0x80) & 0x0bu) || !math::finite(p) ||
-                horizontal_distance_squared(p, position) > 8.f * 8.f) {
+                horizontal_distance_squared(p, position) > 85.f * 85.f) {
                 travel[owner & 0xfff].owner = 0;
             } else {
                 record_position(owner, p);
@@ -235,7 +235,7 @@ void __cdecl observe(Object pair) noexcept {
     if (approach < .40f || closing < .40f || !can_be_bumped(human, player)) return;
     pending[(first_pending + pending_count) % pending.size()] = {
         owner, watched_owner, human, native::to_sdk(point), native::to_sdk(direction), closing,
-        native::next_hit_order()};
+        native::next_hit_order(), native::to_sdk(npc_velocity)};
     ++pending_count;
     const float separated = std::sqrt(horizontal_distance_squared(player_root, human_root)) + .20f;
     admitted[admitted_count++] = {owner, separated * separated};
@@ -303,7 +303,7 @@ void clear() noexcept {
 
 void sample(float seconds) noexcept {
     const auto human = read<Object>(native::address(0x21703d4));
-    if (!std::isfinite(seconds) || seconds <= 0.f || seconds > .25f || !single_player() || !on_foot(human)) {
+    if (!std::isfinite(seconds) || seconds <= 0.f || seconds > .25f || !single_player() || !human) {
         if (player_sample.human) clear();
         return;
     }
@@ -313,17 +313,29 @@ void sample(float seconds) noexcept {
         clear();
         return;
     }
+    const bool walking = on_foot(human);
     if (player_sample.human != human || (watched_owner && watched_owner != owner) ||
         !continuous(position, player_sample.position, seconds)) {
         clear();
-    } else {
+    } else if (walking) {
         watched_owner = owner;
         release_separated(position);
     }
+    if (!walking) {
+        watched_owner = 0;
+        admitted_count = first_pending = pending_count = 0;
+    }
     player_sample = {human, position, seconds};
     game_time += seconds;
-    record_position(owner, position);
+    if (walking) record_position(owner, position);
     sample_nearby_humans(human, position);
+}
+
+native::Vec recent_velocity(native::Object human) noexcept {
+    Vec velocity{};
+    if (!human || !incoming_velocity(read<unsigned>(human, 0x44), read<Vec>(human, 0x14), velocity))
+        return {};
+    return native::to_sdk(velocity);
 }
 
 bool next(Contact& contact) noexcept {
